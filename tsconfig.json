@@ -6,7 +6,6 @@
     "outDir": "dist",
     "rootDir": ".",
     "strict": true,
-    "noUncheckedIndexedAccess": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
     "sourceMap": true
