@@ -1,128 +1,75 @@
-# Design: Promotion & Pricing Engine
+# Design: Promotion and pricing engine (P3)
 
-## 1. The hard core
+## 1. The hard core, and the answers
 
-Given a cart and a set of promotion rules, find the lowest valid total and say exactly why.
+**Best price is a combinatorial search.** Each unit (qty 3 = 3 units) can be used by one non-stackable rule: a percent or fixed discount, or one application of a buy-x-get-y or bundle. One rule per exclusivity group. Stackables and order rules (spend threshold, nth visit) are valued afterwards, on what is left. Picking units for rules is set packing. Greedy is wrong whenever a big saving takes units that smaller rules would use better (8 of the 40 golden carts). The engine:
 
-Each unit (a line with qty 3 is 3 units) can be used by at most one non-stackable unit-level rule: a percent or fixed discount, one application of a buy-x-get-y, or one application of a bundle. Rules in the same exclusivity group cannot both apply. Stackable discounts and order-level rules (spend thresholds, nth visit) are valued afterwards, on the subtotal that is left once unit-level rules have applied. Choosing which units go to which rule is a set-packing problem. Greedy (biggest saving first) is wrong on adversarial carts: a big bundle can take a unit that two smaller rules would have used for more.
+1. **Indexes** rules by sku and category when a version is published, so a cart only touches rules that mention it.
+2. **Splits** the cart into parts that cannot affect each other (`engine/parts.ts`): units linked by a multi-unit rule or a shared group. Search cost becomes the sum over parts, not the product. The split is used only when it provably keeps the optimum; a 600-cart test compares it with the full search.
+3. **Greedy, then local search:** ban one applied rule at a time and rerun greedy, keeping any ban that lowers the total. Never worse than greedy.
+4. **Branch and bound** from that answer, with a group-aware upper bound, symmetry breaking for identical units, and dominance for uncontested units. Stops after a **node budget** (500), not a time limit, so the same input always gives the same answer on any machine. `trace.search.complete` says whether the optimum was proven.
 
-The engine (`app/src/engine`) solves it in three stages:
+Ties: lower total, then higher-priority rules, then lower rule ids, then the exact unit assignment. **Evidence:** 10,000 random adversarial carts match a brute-force oracle exactly; 40 golden carts are checked against the engine, the oracle and greedy.
 
-1. **Greedy plus local search.** Greedy, then repeatedly ban one applied rule and rerun greedy, keeping any ban that lowers the total. Each pass is linear, and passes are capped at 40.
-2. **Branch and bound** from that starting answer, over units in a fixed order, with:
-   - an upper bound that accounts for exclusivity groups;
-   - symmetry breaking between identical units;
-   - dominance, which fixes uncontested units in advance.
+**Latency.** Pricing never touches the database: rules are compiled once per version, and the customer facts it needs (visit number, used offers) are read before pricing starts. It runs in worker threads, so the event loop only does I/O. A CPU profile showed two-thirds of the time going to re-matching stackable rules at every search leaf; precomputing those matches per cart halved engine time (60-unit cart: p50 8.5 ms, p95 21 ms).
 
-   When it finishes, the answer is proven optimal.
-3. **Budget in nodes, not milliseconds.** The same input always gives the same output, on any machine and under any load. The trace's `search.complete` says whether optimality was proven.
+**Where a once-per-30-days claim is reserved.** Only at checkout, inside the order's transaction. Quoting is read-only and reserves nothing, so an **abandoned quote holds nothing back** and simply expires after 15 minutes.
 
-Ties are broken by a total order: lower total, then higher-priority rules, then lower rule ids, then the exact assignment. The result therefore never depends on search order.
+**Spreading a discount without losing a cent.** Largest remainder over line nets after item discounts, with ties to the last line: 1,000 over three equal lines is 333/333/334. Lines always sum exactly to the discount, and a partial return refunds the net paid (property-tested).
 
-**Correctness evidence.** `tests/oracle.test.ts` prices 10,000 random small carts with adversarial rule mixes and compares each total to a naive brute-force oracle (`harness/oracle.ts`), which shares rule semantics but not search. Every total must match exactly.
+## 2. Components
 
-**Budget choice.** Measured with `harness/budget.ts` (500 rules, 60 carts per size, compared against a 200k-node reference). At the default of 500 nodes, 30-line carts take p95 ~37 ms and match the reference on every cart. Across all sizes, two of 240 carts missed a saving (75 and 190 minor units). At 20,000 nodes, 30-line p95 was ~1.5 s and found nothing extra.
+```
+ client ──> nginx :8088 ──┬──> app1 ─┐   each app (Node):
+  (round robin; a failed  └──> app2 ─┤     api/      Fastify routes, zod validation
+   replica is skipped 2 s)            │     store/    transactions, advisory locks, rule-set cache
+                                      │     pricing/  worker-thread pool (4), bounded queue
+                                      │       └─ engine/  pure: index, split, search, spread, trace
+                                      └──> Postgres: rule_sets, quotes, orders, claims, returns
+ harness/ (separate): generator, golden pack, brute-force oracle, load + invariant checker, verify
+```
 
-**Money.** Integer minor units only. Order-level discounts are spread across lines by largest remainder, so line amounts always sum to the order total exactly. A refund is the net paid for the returned lines.
+## 3. Assumptions
 
-## 2. Assumptions
+- The caller (cart service) supplies sku, category and unit price; the engine trusts them.
+- A visit is a completed order; the visit number is this calendar month's orders (UTC) plus one.
+- `oncePerCustomerDays: N`: at most one redemption in any N days, counted from checkout. Anonymous carts never get limited or nth-visit rules.
+- At most 100 lines and 200 units per cart.
 
-- The caller (a cart service) supplies sku, category and unit price. The engine trusts them; it does not own a catalogue.
-- "Visit" means a completed order. The visit number is the customer's orders this calendar month (UTC) plus one.
-- `oncePerCustomerDays: N` means a customer may redeem the rule at most once in any N-day window, counted from checkout time.
-- Anonymous customers never get customer-limited or nth-visit rules (`customer_required`, `visit_unknown`).
-- A cart is at most 100 lines and 200 units. Units, not lines, drive search cost.
+## 4. Data model (`db/001_schema.sql`)
 
-## 3. Components
-
-| Component | Responsibility |
+| Table | Key points |
 |---|---|
-| `engine/` | Pure function `priceCart(ruleSet, cart, ctx) -> result + trace`. No I/O. |
-| `pricing/` | A worker-thread pool that runs the engine off the event loop. Each worker compiles a rule-set version once, and its rules are sent to it only the first time. One job per worker; a bounded queue. |
-| `store/store.ts` | Postgres: publishes rule sets, stores quotes, checks out, handles returns. Caches each version's rules. |
-| `api/routes.ts` | HTTP and request validation (zod). |
-| nginx | Round-robin across two stateless replicas. |
-
-API:
-
-| Method and path | Purpose |
-|---|---|
-| `POST /rule-sets` | Validate and publish the next version (201) |
-| `GET /rule-sets/current`, `GET /rule-sets/:version` | Read a version |
-| `POST /quotes` `{customerId?, cart}` | Price at the current version; store a quote that holds for 15 minutes |
-| `GET /quotes/:id` | Read a quote |
-| `POST /orders` `{quoteId}` | Check out: 201 created, or 200 for a repeat of the same quote |
-| `GET /orders/:id` | Read an order |
-| `GET /metrics` | This replica's pricing counters: jobs, engine time, time including queueing, refusals |
-| `POST /orders/:id/returns` `{lines}` | Refund whole lines at the net paid |
-
-## 4. Data model
-
-See `db/001_schema.sql`.
-
-- `rule_sets(version, rules)`: immutable, so a compiled version can be cached forever.
-- `quotes`: the cart, the customer context it was priced with, the result and the expiry.
-- `orders`: `UNIQUE(quote_id)`.
-- `claims(customer_id, rule_id, order_id, expires_at)`: one row per limited rule redeemed.
-- `returns(order_id, line)`: primary key on `(order_id, line)`.
+| `rule_sets(version, rules)` | Immutable; the highest version is live |
+| `quotes` | Version, cart, customer context, search budgets, result, total, expiry: everything a replay needs |
+| `orders` | `UNIQUE(quote_id)`; `quoted_total`, `repriced` |
+| `claims(customer_id, rule_id, order_id, expires_at)` | One row per limited rule redeemed |
+| `returns(order_id, line)` | Primary key blocks a second refund of a line |
 
 ## 5. Consistency model
 
-- **Rule-set versions.** A quote is priced at the version that was current when it was made, and checkout honours that version until the quote expires, even if newer versions have been published. Publishing takes an advisory lock, so concurrent publishes get distinct, consecutive versions.
-- **Once-per-customer and visit counts across replicas.** Checkout runs in one transaction under a per-customer advisory lock (`pg_advisory_xact_lock(2, hashtext(customer))`), so checkouts for one customer are serialised whichever replica serves them. Under the lock it re-reads the customer's live claims and visit number. If they differ from the quote's, it reprices at the quote's version:
-  - same total: the order goes through, with the repriced breakdown;
-  - different total: `409 quote_stale` with both totals. The price never changes silently.
+- **Versions.** Publishing inserts the next version under an advisory lock: one atomic row, so every replica sees the old version or the new one, never a mix. A quote records its version and is priced entirely with it. Checkout and `GET /quotes/{id}/replay` use that version, its stored customer context and search budgets, so a replay matches field for field.
+- **Customer limits across replicas.** Checkout takes a per-customer advisory lock (`pg_advisory_xact_lock(2, hashtext(customer))`), so two branches checking out one customer are serialised. Under the lock it re-reads used offers and visit count. If they changed since the quote, the cart is repriced at the quote's version: the order goes through without the offer, `repriced: true` with the quoted total alongside, and the trace says why (`customer_limit`). The claim row is written in the same transaction.
+- **Idempotency.** One order per quote (`UNIQUE(quote_id)`): retrying a checkout returns the same order (200).
+- **Time.** All timestamps use the database clock, so replica clock skew changes nothing.
 
-  Claims are inserted in the same transaction as the order.
-- **Idempotent checkout.** Repeating a checkout for the same quote returns the same order. `UNIQUE(quote_id)` with `ON CONFLICT DO NOTHING` covers anonymous quotes, which take no lock.
-- **Returns.** Taken under `SELECT ... FOR UPDATE` on the order; the primary key on `(order_id, line)` blocks double refunds.
-- **Time.** Every timestamp and expiry uses the database's `now()`, so clock skew between replicas cannot change an outcome.
+## 6. Failure modes
 
-Verified by `tests/api.test.ts`, with two in-process apps on separate pools standing in for the two replicas:
-- concurrent once-per-customer checkouts give exactly one 201 and one 409;
-- 10 concurrent checkouts of one quote create one order;
-- 6 concurrent returns of one line give one refund;
-- 8 concurrent publishes get versions 1 to 8.
-
-Also verified end to end by `harness/load.ts` through nginx: 2,000 journeys at concurrency 32 with every invariant holding.
-
-## 6. Failure modes and handling
-
-| Failure | Behaviour |
+| Failure | Handling |
 |---|---|
-| Cart too large for the search budget | Best answer found within the budget (never worse than greedy); `search.complete: false` in the trace |
-| Customer context changed between quote and checkout | Reprice; `409 quote_stale` if the total moved |
-| Quote expired | `410 quote_expired`; the client re-quotes |
-| Checkout retried after a timeout | Same order returned (200) |
-| Replica dies mid-checkout | Transaction rolls back; the retry goes to the other replica and is idempotent |
-| No rule set published | `503 no_rule_set_published` |
-| Invalid rules or cart | `400 invalid_request` with zod issues; nothing is stored |
-| Database unavailable | 500, and `/health` fails so the load balancer can see it |
-| Pricing queue full (more than 256 waiting per replica) | `503 overloaded` with `Retry-After: 1`, instead of unbounded latency |
-| Pricing worker crashes | Only its in-flight job fails (500); a fresh worker replaces it and is sent the rules again |
-| Replica killed under load | Verified with `harness/load.ts`: only requests in flight on that replica fail (502). nginx skips it for 2 s and retries refused connections on the other replica. Clients retry checkouts safely; one checkout committed just before the kill, and its retry returned the same order. All invariants held. |
-
-## 6a. Capacity
-
-Measured with `harness/load.ts` on one 12-core machine that runs everything: both replicas, Postgres, nginx and the load generator. Results:
-
-- **The thread hand-off costs about 1 ms.** At low concurrency the engine takes 12–13 ms per quote, and about 1 ms more with the hand-off included.
-- **Workers raise throughput but hit the machine's limit.** At concurrency 32, two replicas went from 56–62 journeys/s inline to 112 with 4 workers each.
-
-| Workers per replica | Journeys/s | Quote p95 |
-|---|---|---|
-| 0 (inline) | 56–62 | 514 ms |
-| 2 | 86 | 505 ms |
-| 3 | 105 | 300 ms |
-| 4 | 112 | 267 ms |
-| 5 | about 100 | 300 ms |
-
-Beyond 4 workers, per-job engine time rises (13 ms idle against 37–53 ms under load) because every process shares the same cores. On separate hosts, throughput should grow with the number of replica cores. That has not been measured here.
+| Search budget runs out | Best found so far (never worse than greedy); `search.complete: false` |
+| Offer used elsewhere between quote and checkout | Repriced without it, explained in the trace |
+| Checkout retried, or replica killed mid-checkout | Transaction rolls back or commits once; retry returns the same order. Tested by killing a replica under load: invariants held |
+| Quote expired | `410`; client re-quotes |
+| Pricing queue full (> 256 per replica) | `503 overloaded` + `Retry-After`, not unbounded latency |
+| Pricing worker crashes | Only its job fails; it is replaced and sent the rules again |
+| Invalid rules or cart | `400` with the problems listed; nothing stored |
+| Database down | `500`; `/health` fails so the balancer sees it |
 
 ## 7. Deliberately left out
 
-- Authentication and authorisation, including who may publish rules.
-- Rule scheduling (start and end dates). Publish a new version instead.
-- Partial-quantity returns: returns are whole lines only.
-- Giving a once-per-customer claim back on return. Claims are kept so that buy, return and buy again cannot reuse the promotion.
-- Idempotency keys on returns. A retried return after a lost response gets `409 line_already_returned`. That is safe (never a double refund), but the client then has to read the order to learn the refund.
+- Authentication, and who may publish rules.
+- Rule start and end dates (publish a new version instead); partial-quantity returns.
+- Releasing a claim on return: kept, so buy, return, buy again cannot reuse an offer.
+- Idempotency keys on returns: a retried return gets `409 line_already_returned` (never a double refund).
+- **Risk that remains:** on carts above about 40 units the search seldom finishes, so the price is the best found, not a proven optimum; and p95 under 50 ms at 200 requests/s was not reached on one shared laptop (README, Known limits).

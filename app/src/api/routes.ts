@@ -26,6 +26,14 @@ const quoteBody = z.object({ customerId: z.string().min(1).max(128).optional(), 
 const checkoutBody = z.object({ quoteId: z.uuid() });
 const returnBody = z.object({ lines: z.array(z.number().int().min(0)).min(1).max(MAX_LINES) });
 const publishBody = z.object({ rules: z.array(z.unknown()) });
+const simulateBody = z
+  .object({ rules: z.array(z.unknown()), from: z.iso.datetime({ offset: true }).optional(), to: z.iso.datetime({ offset: true }).optional() })
+  .transform((b) => {
+    const to = b.to ? new Date(b.to) : new Date();
+    const from = b.from ? new Date(b.from) : new Date(to.getTime() - 7 * 24 * 3600 * 1000);
+    return { rules: b.rules, from, to };
+  })
+  .refine((b) => b.from < b.to, { message: "from must be before to" });
 const idParam = z.object({ id: z.uuid() });
 const versionParam = z.object({ version: z.coerce.number().int().positive() });
 
@@ -47,13 +55,25 @@ export function registerRoutes(app: FastifyInstance, store: Store): void {
 
   app.get("/rule-sets/:version", async (req) => store.getRuleSet(versionParam.parse(req.params).version));
 
+  // "What would these orders have cost under this draft?" Default window: the last 7 days.
+  app.post("/simulations", async (req) => {
+    const { rules, from, to } = simulateBody.parse(req.body);
+    return store.simulate(rules, from, to);
+  });
+
   app.post("/quotes", async (req, reply) => {
     const { customerId, cart } = quoteBody.parse(req.body);
+    const timing: Record<string, number> = {};
+    const quote = await store.quote(customerId ?? null, cart, timing);
+    // Where the time went, per stage, for load tests and browser dev tools.
+    reply.header("server-timing", Object.entries(timing).map(([k, v]) => `${k};dur=${v.toFixed(1)}`).join(", "));
     reply.code(201);
-    return store.quote(customerId ?? null, cart);
+    return quote;
   });
 
   app.get("/quotes/:id", async (req) => store.getQuote(parseId(req.params, "quote_not_found")));
+
+  app.get("/quotes/:id/replay", async (req) => store.replay(parseId(req.params, "quote_not_found")));
 
   app.post("/orders", async (req, reply) => {
     const { quoteId } = checkoutBody.parse(req.body);

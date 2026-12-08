@@ -1,4 +1,4 @@
-import { matches, singleSaving } from "./applications.js";
+import { singleSaving } from "./applications.js";
 import { percentOf } from "./money.js";
 import type { OrderRule, SingleRule } from "./rules.js";
 import type { Unit } from "./types.js";
@@ -15,6 +15,17 @@ import type { Unit } from "./types.js";
 export interface LeafRules {
   stackables: SingleRule[]; // sorted priority desc, id asc
   orders: OrderRule[];
+  /**
+   * Indices of the units each stackable matches. Fixed for a cart, so computed once: the search
+   * evaluates thousands of leaves, and rescanning every unit per rule per leaf was ~2/3 of pricing
+   * time on 60-unit carts (CPU profile, harness/rate.ts shape).
+   */
+  stackUnits: number[][]; // aligned with stackables
+  /**
+   * Net amount of units outside this problem, already decided. Non-zero only when a cart is searched
+   * in parts (engine/parts.ts): order rules must still see the whole cart's subtotal.
+   */
+  offset: number;
 }
 
 export interface LeafResult {
@@ -35,14 +46,19 @@ const byPriorityThenId = (a: LeafRule, b: LeafRule) => b.priority - a.priority |
 export function evaluateLeaf(
   units: readonly Unit[],
   unitNet: readonly number[],
-  owners: ReadonlyMap<string, string>,
+  owners: ReadonlyMap<string, unknown>,
   leaf: LeafRules,
 ): LeafResult {
-  const base = unitNet.reduce((a, b) => a + b, 0);
+  const base = unitNet.reduce((a, b) => a + b, leaf.offset);
   const value = new Map<LeafRule, number>();
-  for (const r of leaf.stackables) {
-    value.set(r, units.reduce((s, u, i) => s + (matches(r.target, u) ? singleSaving(r, unitNet[i]) : 0), 0));
-  }
+  const stackIdx = new Map<SingleRule, number[]>();
+  leaf.stackables.forEach((r, k) => {
+    const idx = leaf.stackUnits[k];
+    stackIdx.set(r, idx);
+    let v = 0;
+    for (const i of idx) v += singleSaving(r, unitNet[i]);
+    value.set(r, v);
+  });
   for (const r of leaf.orders) value.set(r, orderAmount(r, base));
 
   // Pick: all ungrouped with value; per free group the best (value desc, priority desc, id asc).
@@ -64,11 +80,14 @@ export function evaluateLeaf(
   const stacks: LeafResult["stacks"] = [];
   for (const r of picked) {
     if (r.kind !== "single") continue;
-    const perUnit = units.map((u, i) => (matches(r.target, u) ? Math.min(singleSaving(r, unitNet[i]), net[i]) : 0));
-    perUnit.forEach((s, i) => (net[i] -= s));
+    const perUnit = new Array<number>(units.length).fill(0);
+    for (const i of stackIdx.get(r)!) {
+      perUnit[i] = Math.min(singleSaving(r, unitNet[i]), net[i]);
+      net[i] -= perUnit[i];
+    }
     stacks.push({ rule: r, perUnit });
   }
-  let remaining = net.reduce((a, b) => a + b, 0);
+  let remaining = net.reduce((a, b) => a + b, leaf.offset);
   const orders: LeafResult["orders"] = [];
   for (const r of picked) {
     if (r.kind !== "order") continue;

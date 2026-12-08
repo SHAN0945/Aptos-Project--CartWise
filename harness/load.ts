@@ -6,7 +6,7 @@
  * Few customers and many once-per-customer rules make checkouts for the same customer race on purpose.
  * Afterwards it checks, from the responses alone:
  *   - no customer redeemed a limited rule twice
- *   - every order total equals the total of the quote it came from
+ *   - every order total equals its quote's total, unless the order says it was repriced
  *   - a retried checkout returns the same order
  *   - refunds equal the net of the returned lines
  */
@@ -72,7 +72,9 @@ async function journey(k: number) {
   lat.checkout.push(o.ms);
   count(statuses, `checkout ${o.status}${o.status >= 400 ? " " + o.json.error : ""}`);
   if (o.status !== 201 && !(o.retried && o.status === 200)) return; // 200 after a retry: the first attempt committed
-  if (o.json.total !== q.json.total) violations.push(`order ${o.json.orderId} total ${o.json.total} != quote ${q.json.total}`);
+  // An order keeps its quoted price unless the customer's state changed first (then repriced, and explained).
+  if (o.json.repriced) count(statuses, "checkout repriced");
+  else if (o.json.total !== q.json.total) violations.push(`order ${o.json.orderId} total ${o.json.total} != quote ${q.json.total}`);
 
   if (customerId) {
     for (const a of o.json.trace.applied) {
@@ -84,7 +86,9 @@ async function journey(k: number) {
   }
 
   if (k % 10 === 3) {
-    const again = await call("POST", "/orders", { quoteId: q.json.quoteId });
+    // A transport failure (replica killed) is retried like any client would; the server must still
+    // return the same order, never a second one.
+    const again = await withRetry("POST", "/orders", { quoteId: q.json.quoteId }, () => retries++);
     if (again.status !== 200 || again.json.orderId !== o.json.orderId) violations.push(`retry of ${q.json.quoteId} gave ${again.status}`);
   }
   if (k % 20 === 7) {

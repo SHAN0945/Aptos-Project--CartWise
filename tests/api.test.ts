@@ -100,6 +100,13 @@ describe.skipIf(!url).each([0, 2])("API over Postgres, %i pricing workers", (wor
     expect(m).toMatchObject({ replica: "a", pricing: { mode: workers ? "workers" : "inline", workers, jobs: 1 } });
   });
 
+  it("reports per-stage server timing on a quote", async () => {
+    await publish([{ id: "R1", type: "percent_off", target: { skus: ["s1"] }, percent: 10 }]);
+    const res = await post(a, "/quotes", { cart: { lines: [line("s1", 1000)] } });
+    expect(res.statusCode).toBe(201);
+    expect(res.headers["server-timing"]).toMatch(/^read;dur=[\d.]+, price;dur=[\d.]+, write;dur=[\d.]+$/);
+  });
+
   it("lets exactly one of many concurrent checkouts of the same quote create the order", async () => {
     await publish([]);
     const q = await quote({ lines: [line("s1", 1000)] });
@@ -121,6 +128,64 @@ describe.skipIf(!url).each([0, 2])("API over Postgres, %i pricing workers", (wor
     expect((await quote({ lines: [line("s1", 1000)] })).total).toBe(1000);
   });
 
+  it("replays a quote under its own version after a newer one is published (brief: v12 then v13)", async () => {
+    await publish([
+      { id: "X", type: "buy_x_get_y", buy: { target: { skus: ["shirt"] }, qty: 2 }, get: { target: { skus: ["cap"] }, qty: 1 } },
+      { id: "Y", type: "percent_off", target: { skus: ["shirt"] }, percent: 40 },
+    ]);
+    const q = await quote({ lines: [line("shirt", 2000, 2, "tops"), line("cap", 1000, 1, "hats")] });
+    expect(q.total).toBe(3400);
+    await publish([{ id: "Z", type: "percent_off", target: { skus: ["cap"] }, percent: 90 }]);
+
+    const r = await b.inject({ method: "GET", url: `/quotes/${q.quoteId}/replay` });
+    expect(r.statusCode).toBe(200);
+    const rep = r.json();
+    expect(rep).toMatchObject({ quoteId: q.quoteId, matches: true, version: 1, total: 3400, quotedTotal: 3400 });
+    expect(rep.trace).toEqual(q.trace);
+    expect(rep.lines).toEqual(q.lines);
+    expect((await quote({ lines: [line("cap", 1000, 1, "hats")] })).total).toBe(100); // new quotes use v2
+  });
+
+  it("replays with the customer context the quote was priced with, not today's", async () => {
+    await publish([
+      { id: "WELCOME", type: "percent_off", target: { skus: ["s1"] }, percent: 50, oncePerCustomerDays: 30 },
+      { id: "SECOND", type: "nth_visit", n: 1, amount: 100 },
+    ]);
+    const q = await quote({ lines: [line("s1", 1000)] }, "erin");
+    expect(q.total).toBe(400);
+    expect((await post(a, "/orders", { quoteId: q.quoteId })).statusCode).toBe(201); // erin now has a claim and a visit
+    const rep = (await b.inject({ method: "GET", url: `/quotes/${q.quoteId}/replay` })).json();
+    expect(rep).toMatchObject({ matches: true, total: 400 });
+  });
+
+  it("returns 404 when replaying an unknown quote", async () => {
+    await publish([]);
+    expect((await a.inject({ method: "GET", url: `/quotes/${crypto.randomUUID()}/replay` })).statusCode).toBe(404);
+  });
+
+  it("simulates last week's orders under a draft without publishing it", async () => {
+    await publish([{ id: "TEN", type: "percent_off", target: { skus: ["s1"] }, percent: 10 }]);
+    for (const cart of [{ lines: [line("s1", 1000)] }, { lines: [line("s1", 1000, 2), line("s2", 500)] }]) {
+      const q = await quote(cart);
+      expect((await post(a, "/orders", { quoteId: q.quoteId })).statusCode).toBe(201);
+    }
+    const old = await quote({ lines: [line("s1", 1000)] });
+    await post(a, "/orders", { quoteId: old.quoteId });
+    await pools[0].query("UPDATE orders SET created_at = now() - interval '10 days' WHERE quote_id = $1", [old.quoteId]);
+
+    const r = await post(b, "/simulations", {
+      rules: [{ id: "HALF", type: "percent_off", target: { skus: ["s1"] }, percent: 50 }, { id: "T", type: "spend_threshold", minSubtotal: 2000, amount: 100 }],
+    });
+    expect(r.statusCode).toBe(200);
+    // Actual: 900 + (1800 + 500) = 3200. Draft: 500 + (1000 + 500 = 1500, under 2000: no T) = 2000.
+    expect(r.json()).toMatchObject({ orders: 2, truncated: false, actualTotal: 3200, draftTotal: 2000, difference: -1200 });
+    expect(r.json().rules).toEqual([{ rule: "HALF", orders: 2, saving: 1500 }]);
+    expect(r.json().biggestChanges.map((c: { actual: number; draft: number }) => [c.actual, c.draft])).toEqual([[2300, 1500], [900, 500]]);
+    expect((await a.inject({ method: "GET", url: "/rule-sets/current" })).json().version).toBe(1); // nothing published
+
+    expect((await post(a, "/simulations", { rules: [{ id: "X", type: "percent_off", target: {}, percent: 10 }] })).statusCode).toBe(400);
+  });
+
   it("refuses an expired quote", async () => {
     await publish([]);
     const q = await quote({ lines: [line("s1", 1000)] });
@@ -138,11 +203,14 @@ describe.skipIf(!url).each([0, 2])("API over Postgres, %i pricing workers", (wor
     expect(q1.total).toBe(500);
     expect(q2.total).toBe(500);
 
+    // Brief: exactly one redemption gets the offer; the other order is priced without it, with the reason.
     const [r1, r2] = await Promise.all([post(a, "/orders", { quoteId: q1.quoteId }), post(b, "/orders", { quoteId: q2.quoteId })]);
-    const codes = [r1.statusCode, r2.statusCode].sort();
-    expect(codes).toEqual([201, 409]);
-    const stale = [r1, r2].find((r) => r.statusCode === 409)!.json();
-    expect(stale).toEqual({ error: "quote_stale", quotedTotal: 500, currentTotal: 1000 });
+    expect([r1.statusCode, r2.statusCode]).toEqual([201, 201]);
+    const orders = [r1.json(), r2.json()].sort((x, y) => x.total - y.total);
+    expect(orders[0]).toMatchObject({ total: 500, quotedTotal: 500, repriced: false });
+    expect(orders[0].trace.applied.map((x: { rule: string }) => x.rule)).toEqual(["WELCOME"]);
+    expect(orders[1]).toMatchObject({ total: 1000, quotedTotal: 500, repriced: true });
+    expect(orders[1].trace.rejected).toContainEqual({ rule: "WELCOME", reason: "customer_limit" });
 
     const { rows } = await pools[0].query("SELECT customer_id, rule_id FROM claims");
     expect(rows).toEqual([{ customer_id: "alice", rule_id: "WELCOME" }]);
@@ -153,6 +221,25 @@ describe.skipIf(!url).each([0, 2])("API over Postgres, %i pricing workers", (wor
     expect((await quote(cart, "bob")).total).toBe(500);
     const anon = await quote(cart);
     expect(anon.trace.rejected).toContainEqual({ rule: "WELCOME", reason: "customer_required" });
+  });
+
+  it("gives a once-per-30-days offer to exactly one of 200 concurrent redemptions across two replicas", async () => {
+    await publish([{ id: "WELCOME", type: "fixed_off", target: { skus: ["s1"] }, amount: 300, oncePerCustomerDays: 30 }]);
+    const cart = { lines: [line("s1", 1000)] };
+    const quotes = await Promise.all(Array.from({ length: 200 }, (_, i) => quote(cart, "frank", i % 2 ? a : b)));
+    expect(quotes.every((q) => q.total === 700)).toBe(true); // nothing reserved at quote time
+
+    const rs = await Promise.all(quotes.map((q, i) => post(i % 2 ? b : a, "/orders", { quoteId: q.quoteId })));
+    expect(rs.every((r) => r.statusCode === 201)).toBe(true);
+    const orders = rs.map((r) => r.json());
+    const redeemed = orders.filter((o) => o.trace.applied.some((x: { rule: string }) => x.rule === "WELCOME"));
+    expect(redeemed).toHaveLength(1);
+    expect(redeemed[0].total).toBe(700);
+    const others = orders.filter((o) => o !== redeemed[0]);
+    expect(others.every((o) => o.total === 1000 && o.repriced)).toBe(true);
+    expect(others.every((o) => o.trace.rejected.some((x: { rule: string; reason: string }) => x.rule === "WELCOME" && x.reason === "customer_limit"))).toBe(true);
+    const { rows } = await pools[0].query("SELECT COUNT(*)::int AS n FROM claims WHERE customer_id = 'frank'");
+    expect(rows[0].n).toBe(1);
   });
 
   it("counts visits per calendar month from completed orders", async () => {

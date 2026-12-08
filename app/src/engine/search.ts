@@ -21,6 +21,7 @@ export interface Problem {
   leaf: LeafRules;
   stackUB: number; // most all stackable rules together could save
   fixed: { unit: number; rule: SingleRule; saving: number }[]; // decided by dominance, never branched on
+  thresholdAtRisk: boolean; // some spend threshold could be lost by saving too much at unit level
 }
 
 export interface Solution {
@@ -214,13 +215,9 @@ class State {
     this.save -= app.saving;
   }
 
-  ownerIds(): Map<string, string> {
-    return new Map([...this.owners].map(([g, o]) => [g, o.id]));
-  }
-
   /** Best complete solution for the current unit assignment, or `incumbent` if none beats it. */
   bestLeaf(incumbent: Solution | null): Solution | null {
-    const leaf = evaluateLeaf(this.p.units, this.net, this.ownerIds(), this.p.leaf);
+    const leaf = evaluateLeaf(this.p.units, this.net, this.owners, this.p.leaf);
     if (incumbent && leaf.total > incumbent.total) return incumbent;
     const sol = makeSolution(this.p.units, this.apps, leaf);
     return !incumbent || compareSolutions(sol, incumbent) < 0 ? sol : incumbent;

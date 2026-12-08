@@ -7,10 +7,11 @@ import type { Cart, PricingContext } from "../engine/types.js";
 
 /**
  * Prices a cart at a rule-set version. `rules` is that version's raw JSON; versions are
- * immutable, so implementations may compile once and cache by version.
+ * immutable, so implementations may compile once and cache by version. `opts` (search budgets)
+ * travel with each job, because a quote records them and its replay must use the same ones.
  */
 export interface Pricer {
-  price(version: number, rules: unknown, cart: Cart, ctx: PricingContext): Promise<PriceResult>;
+  price(version: number, rules: unknown, cart: Cart, ctx: PricingContext, opts: PriceOptions): Promise<PriceResult>;
   stats(): PricerStats;
   close(): Promise<void>;
 }
@@ -36,16 +37,15 @@ export class PricerOverloaded extends Error {
 /** Prices on the calling thread. Simple, and right for tests and single-core hosts. */
 export class InlinePricer implements Pricer {
   private readonly compiled = new Map<number, CompiledRuleSet>();
-  constructor(private readonly opts: PriceOptions = {}) {}
 
   private jobs = 0;
   private ms = 0;
 
-  async price(version: number, rules: unknown, cart: Cart, ctx: PricingContext): Promise<PriceResult> {
+  async price(version: number, rules: unknown, cart: Cart, ctx: PricingContext, opts: PriceOptions): Promise<PriceResult> {
     const t = performance.now();
     let cs = this.compiled.get(version);
     if (!cs) this.compiled.set(version, (cs = compileRuleSet(version, rules)));
-    const out = priceCart(cs, cart, ctx, this.opts);
+    const out = priceCart(cs, cart, ctx, opts);
     this.jobs++;
     this.ms += performance.now() - t;
     return out;
@@ -62,7 +62,6 @@ export interface PoolOptions {
   size?: number;
   /** Jobs allowed to wait for a worker before new ones are refused with PricerOverloaded. */
   maxQueue?: number;
-  price?: PriceOptions;
 }
 
 interface Job {
@@ -71,6 +70,7 @@ interface Job {
   rules: unknown;
   cart: Cart;
   ctx: PricingContext;
+  opts: PriceOptions;
   start: number;
   resolve: (r: PriceResult) => void;
   reject: (e: Error) => void;
@@ -108,10 +108,10 @@ export class WorkerPricer implements Pricer {
     return this.slots.length;
   }
 
-  price(version: number, rules: unknown, cart: Cart, ctx: PricingContext): Promise<PriceResult> {
+  price(version: number, rules: unknown, cart: Cart, ctx: PricingContext, opts: PriceOptions): Promise<PriceResult> {
     if (this.closed) return Promise.reject(new Error("pricer closed"));
     return new Promise((resolve, reject) => {
-      const job: Job = { id: this.nextId++, version, rules, cart, ctx, start: performance.now(), resolve, reject };
+      const job: Job = { id: this.nextId++, version, rules, cart, ctx, opts, start: performance.now(), resolve, reject };
       const idle = this.slots.find((s) => !s.job);
       if (idle) this.run(idle, job);
       else if (this.queue.length >= this.maxQueue) {
@@ -143,7 +143,6 @@ export class WorkerPricer implements Pricer {
     // In dev and tests the sources are TypeScript run through tsx; in production, compiled JS.
     const ts = import.meta.url.endsWith(".ts");
     const worker = new Worker(new URL(`./worker.${ts ? "ts" : "js"}`, import.meta.url), {
-      workerData: { price: this.opts.price ?? {} },
       execArgv: ts ? ["--import", "tsx"] : [],
     });
     const slot: Slot = { worker, loaded: new Set(), job: null };
@@ -193,10 +192,11 @@ export class WorkerPricer implements Pricer {
       rules: slot.loaded.has(job.version) ? undefined : job.rules,
       cart: job.cart,
       ctx: job.ctx,
+      opts: job.opts,
     });
   }
 }
 
 export function createPricer(workers: number, opts: PoolOptions = {}): Pricer {
-  return workers > 0 ? new WorkerPricer({ ...opts, size: workers }) : new InlinePricer(opts.price);
+  return workers > 0 ? new WorkerPricer({ ...opts, size: workers }) : new InlinePricer();
 }

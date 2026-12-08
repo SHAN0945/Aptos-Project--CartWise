@@ -2,6 +2,7 @@ import { matches, multiEligible, multiSize, singleSaving } from "./applications.
 import { orderAmount } from "./leaf.js";
 import { spread } from "./money.js";
 import type { CompiledRule, CompiledRuleSet, MultiRule, OrderRule, SingleRule } from "./rules.js";
+import { independentParts, solveByParts } from "./parts.js";
 import { branchAndBound, candidateApps, greedy, improveByBans, type Problem, type Solution } from "./search.js";
 import type { Cart, PricingContext, Unit } from "./types.js";
 
@@ -38,13 +39,16 @@ export interface PriceResult {
     version: number;
     applied: AppliedEntry[];
     rejected: RejectedEntry[];
-    search: { passes: number; nodes: number; complete: boolean };
+    /** parts: independent pieces the cart was searched in (1 = searched whole). */
+    search: { passes: number; nodes: number; complete: boolean; parts: number };
   };
 }
 
 export interface PriceOptions {
   nodeBudget?: number;
   passBudget?: number;
+  /** Search independent parts of the cart separately (engine/parts.ts). Off only to test the split. */
+  split?: boolean;
 }
 
 /**
@@ -96,7 +100,8 @@ function precheck(r: CompiledRule, ctx: PricingContext, grossSubtotal: number): 
   return null;
 }
 
-export function buildProblem(units: Unit[], live: readonly CompiledRule[]): Problem {
+/** `offset`: decided net amount of units outside this problem (see LeafRules.offset). */
+export function buildProblem(units: Unit[], live: readonly CompiledRule[], offset = 0): Problem {
   const singleRules = live.filter((r): r is SingleRule => r.kind === "single" && !r.stackable);
   const stackables = live
     .filter((r): r is SingleRule => r.kind === "single" && r.stackable)
@@ -118,7 +123,7 @@ export function buildProblem(units: Unit[], live: readonly CompiledRule[]): Prob
     (s, r) => s + units.reduce((t, u) => t + (matches(r.target, u) ? singleSaving(r, u.price) : 0), 0),
     0,
   );
-  const subtotal = units.reduce((s, u) => s + u.price, 0);
+  const subtotal = units.reduce((s, u) => s + u.price, offset);
 
   // Dominance: a unit whose only options are single-unit rules nobody else competes for
   // (no shared exclusivity group) gets its best rule outright - unless some spend threshold
@@ -138,7 +143,8 @@ export function buildProblem(units: Unit[], live: readonly CompiledRule[]): Prob
       if (multis[i].length === 0 && uncontested && !stacked && singles[i].length > 0) fixed.push({ unit: i, ...singles[i][0] });
     });
   }
-  return { units, subtotal, singles, multis, multiUB, leaf: { stackables, orders }, stackUB, fixed };
+  const stackUnits = stackables.map((r) => units.flatMap((u, i) => (matches(r.target, u) ? [i] : [])));
+  return { units, subtotal, singles, multis, multiUB, leaf: { stackables, orders, stackUnits, offset }, stackUB, fixed, thresholdAtRisk };
 }
 
 /**
@@ -169,11 +175,29 @@ export function priceCart(cs: CompiledRuleSet, cart: Cart, ctx: PricingContext =
     else live.push(r);
   }
   const problem = buildProblem(units, live);
-  // 1. Greedy plus local search: cheap, good on large carts, never worse than greedy.
-  // 2. Branch and bound from that incumbent: proves the optimum when it finishes within budget.
-  const { best: start, passes } = improveByBans(problem, candidateApps(problem), opts.passBudget ?? DEFAULT_PASS_BUDGET);
-  const { best, nodes, complete } = branchAndBound(problem, opts.nodeBudget ?? DEFAULT_NODE_BUDGET, start);
-  return present(cs.version, cart, units, live, rejected, best, { passes, nodes, complete });
+  // Search one problem: greedy plus local search (cheap, never worse than greedy), then branch and
+  // bound from that incumbent, which proves the optimum when it finishes within the node budget.
+  const solve = (p: Problem) => {
+    const { best: start, passes } = improveByBans(p, candidateApps(p), opts.passBudget ?? DEFAULT_PASS_BUDGET);
+    return { ...branchAndBound(p, opts.nodeBudget ?? DEFAULT_NODE_BUDGET, start), passes };
+  };
+  // Large carts usually fall apart into small independent parts; each part gets the full budget.
+  const parts = opts.split === false ? null : independentParts(problem, live);
+  const unitRules = live.filter((r) => r.kind !== "order" && !(r.kind === "single" && r.stackable));
+  const result = parts
+    ? solveByParts(
+        problem,
+        parts,
+        (idx, offset, withLeaf) => buildProblem(idx.map((i) => units[i]), withLeaf ? live : unitRules, offset),
+        solve,
+      )
+    : solve(problem);
+  return present(cs.version, cart, units, live, rejected, result.best, {
+    passes: result.passes,
+    nodes: result.nodes,
+    complete: result.complete,
+    parts: parts ? parts.free.length + (parts.stack ? 1 : 0) : 1,
+  });
 }
 
 /** The greedy baseline, priced the same way, for comparisons in tests and the harness. */
@@ -181,7 +205,7 @@ export function priceCartGreedy(cs: CompiledRuleSet, cart: Cart, ctx: PricingCon
   const units = expandUnits(cart);
   const gross = units.reduce((s, u) => s + u.price, 0);
   const live = relevantRules(cs, units).filter((r) => precheck(r, ctx, gross) === null);
-  return present(cs.version, cart, units, live, new Map(), greedy(buildProblem(units, live)), { passes: 1, nodes: 0, complete: true });
+  return present(cs.version, cart, units, live, new Map(), greedy(buildProblem(units, live)), { passes: 1, nodes: 0, complete: true, parts: 1 });
 }
 
 function present(
@@ -191,7 +215,7 @@ function present(
   live: readonly CompiledRule[],
   rejected: Map<string, string>,
   best: Solution,
-  search: { passes: number; nodes: number; complete: boolean },
+  search: { passes: number; nodes: number; complete: boolean; parts: number },
 ): PriceResult {
   // Per-unit item savings -> per-line item discount.
   const unitSaving = new Array<number>(units.length).fill(0);
