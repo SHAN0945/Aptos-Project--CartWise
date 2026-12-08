@@ -47,7 +47,11 @@ export interface PriceOptions {
   passBudget?: number;
 }
 
-export const DEFAULT_NODE_BUDGET = 20_000;
+/**
+ * Measured with harness/budget.ts (500 rules, 60 carts per size): above 500 nodes no cart size found
+ * extra savings often enough to pay for it, while 30-line p95 grew from ~37 ms to ~1.5 s at 20k.
+ */
+export const DEFAULT_NODE_BUDGET = 500;
 export const DEFAULT_PASS_BUDGET = 40;
 
 /** Expand lines into units in canonical order: price desc, sku asc, line asc. */
