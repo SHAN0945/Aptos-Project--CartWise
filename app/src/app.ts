@@ -22,6 +22,15 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}) {
   const store = new Store(pool, opts.store, pricer);
   app.addHook("onClose", () => pricer.close());
 
+  // When Postgres restarts it closes every connection, and the pool reports each idle one as an
+  // 'error' event. Unhandled, that event kills the process (found by restarting Postgres under load).
+  // The pool has already dropped the dead connection and opens a new one on the next query.
+  const onPoolError = (err: Error) => app.log.warn({ err }, "idle database connection lost; the pool will reconnect");
+  pool.on("error", onPoolError);
+  app.addHook("onClose", async () => {
+    pool.off("error", onPoolError);
+  });
+
   // Lets the harness see which replica served each request.
   app.addHook("onSend", async (_req, reply) => {
     reply.header("x-replica", replica);

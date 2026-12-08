@@ -126,16 +126,23 @@ export class Store {
 
   private async tx<T>(fn: (c: pg.PoolClient) => Promise<T>): Promise<T> {
     const c = await this.pool.connect();
+    // A connection can drop while the transaction is between queries (checkout waits on repricing).
+    // The client then emits 'error', which would kill the process if nobody listened. Record it, so
+    // the dead connection is destroyed on release instead of going back to the pool.
+    let broken: Error | undefined;
+    const onError = (e: Error) => (broken = e);
+    c.on("error", onError);
     try {
       await c.query("BEGIN");
       const out = await fn(c);
       await c.query("COMMIT");
       return out;
     } catch (e) {
-      await c.query("ROLLBACK").catch(() => {});
+      await c.query("ROLLBACK").catch((err: Error) => (broken ??= err));
       throw e;
     } finally {
-      c.release();
+      c.off("error", onError);
+      c.release(broken);
     }
   }
 

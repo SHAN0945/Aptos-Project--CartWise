@@ -107,6 +107,27 @@ describe.skipIf(!url).each([0, 2])("API over Postgres, %i pricing workers", (wor
     expect(res.headers["server-timing"]).toMatch(/^read;dur=[\d.]+, price;dur=[\d.]+, write;dur=[\d.]+$/);
   });
 
+  it("survives Postgres dropping every connection (as on a restart) and keeps serving", async () => {
+    await publish([{ id: "R1", type: "percent_off", target: { skus: ["s1"] }, percent: 10 }]);
+    await quote({ lines: [line("s1", 1000)] }, "u1", a);
+    await quote({ lines: [line("s1", 1000)] }, "u1", b); // both pools now hold idle connections
+
+    // What a restart does to the apps: the server ends every other connection to the database.
+    const admin = new pg.Client({ connectionString: url });
+    await admin.connect();
+    const { rows } = await admin.query(
+      "SELECT count(pg_terminate_backend(pid))::int AS n FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()",
+    );
+    await admin.end();
+    expect(rows[0].n).toBeGreaterThan(0);
+    await new Promise((r) => setTimeout(r, 200)); // let the pools see the closed connections
+
+    // Unhandled, the pools' 'error' events would have crashed the process (and failed this run).
+    const q = await quote({ lines: [line("s1", 1000)] }, "u1", b);
+    expect(q.total).toBe(900);
+    expect((await post(a, "/orders", { quoteId: q.quoteId })).statusCode).toBe(201);
+  });
+
   it("lets exactly one of many concurrent checkouts of the same quote create the order", async () => {
     await publish([]);
     const q = await quote({ lines: [line("s1", 1000)] });

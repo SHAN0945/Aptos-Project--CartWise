@@ -64,7 +64,7 @@ Ties: lower total, then higher-priority rules, then lower rule ids, then the exa
 | Pricing queue full (> 256 per replica) | `503 overloaded` + `Retry-After`, not unbounded latency |
 | Pricing worker crashes | Only its job fails; it is replaced and sent the rules again |
 | Invalid rules or cart | `400` with the problems listed; nothing stored |
-| Database down | `500`; `/health` fails so the balancer sees it |
+| Database restarts or goes down | Requests fail with `500` while it is down and `/health` fails. Replicas stay up: lost connections are dropped from the pool and reopened on the next query (a restart under load once crashed both replicas, until this was fixed; now tested by killing every connection). A replica that does crash restarts by itself |
 
 ## 7. Deliberately left out
 

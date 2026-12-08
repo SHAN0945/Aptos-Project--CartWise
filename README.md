@@ -4,10 +4,12 @@ Prices carts against versioned promotion rules. It finds the lowest valid total,
 
 ## Run
 
-Prerequisites: Docker Desktop running; Node 24+ for the tests and harness.
+Prerequisites: Docker running; Node 22+ for the tests and harness (checked on 22 and 24). Without Node, the checks can run in a container on the stack's network (named after the project folder, e.g. `fullname_p3_default`):
+`docker run --rm --network fullname_p3_default -v "$PWD:/w" -w /w node:22-alpine sh -c "npm ci && npx tsx harness/verify.ts --base http://lb:80"`
 
 ```
-docker compose up --build        # Postgres, two app replicas, nginx on :8088
+docker compose up --build        # Postgres, two app replicas, nginx on :8088 (leave it running)
+# in a second terminal:
 npm ci                           # only for tests and harness
 npm run verify                   # checks every Definition of Done item against the running stack
 ```
@@ -44,7 +46,7 @@ curl -X POST localhost:8088/orders -H 'content-type: application/json' -d '{"quo
 
 | Command | What it shows |
 |---|---|
-| `npm test` | Engine: 10,000 random carts vs a brute-force oracle, 40 golden carts, split vs whole search, property-based spread tests. Postgres tests are skipped |
+| `npm test` | Engine: 10,000 random carts vs a brute-force oracle, 40 golden carts, split vs whole search, property-based spread tests, and metamorphic tests (7 changes with a known effect on the best price, such as splitting a line, renaming rules or removing one, over 5,000 carts each). Postgres tests are skipped |
 | `npm run test:db` | Everything, plus API tests on real Postgres with two in-process replicas: 200-way redemption race, concurrent checkouts, returns, publishes, replay, simulation. Starts a throwaway Postgres on port 55432 |
 | `npm run verify -- [--rps 200] [--seconds 30] [--chaos]` | Against `docker compose up`: golden pack via the API, 1,000 identical quotes, 200 concurrent redemptions, mid-load publish + 200 replays, exact line sums, p95 at the target rate; `--chaos` kills and restarts a replica during a load run |
 | `npm run blind -- [--seed N]` | The engine on data nothing was tuned on: fresh random seeds each run (printed, replayable), shipping defaults. 3,000 small carts against the brute-force oracle, 400 large carts (1–60 lines, 50–800 rules) checked for exact line sums, never worse than greedy, identical repeat pricing, and the same total with cart lines shuffled. `SEED=n npx tsx harness/rate.ts` does the same for the load test |
@@ -52,7 +54,7 @@ curl -X POST localhost:8088/orders -H 'content-type: application/json' -d '{"quo
 | `npx tsx harness/load.ts [journeys] [concurrency]` | Quote, checkout, retry and return journeys, with an invariant checker |
 | `npx tsx harness/bench.ts`, `harness/budget.ts` | In-process engine latency; missed savings vs search budget |
 
-Last `npm run verify -- --chaos` on the development laptop (12 logical cores, everything on one machine): 7/7 checks passed. 40/40 golden carts, 1 distinct result over 1,000 quotes, exactly 1 of 200 racing redemptions got the offer, 200/200 replays matched across a mid-load publish, line sums exact on every quote, invariants held with a replica killed mid-load, and **p95 29.4 ms at 200 quotes/s** (p50 18.6, p99 37.0; 30-line carts, 500 rules, 6,000 quotes in 30 s). Blind runs on unseen seeds: `npm run blind` passed on 4 seeds (18,000 oracle-checked carts, 2,200 large carts); the load test on 3 unseen seeds gave p95 33.5, 26.6 and 29.2 ms at 200/s with every invariant held.
+Last `npm run verify -- --chaos` on the development laptop (12 logical cores, everything on one machine): 7/7 checks passed. 40/40 golden carts, 1 distinct result over 1,000 quotes, exactly 1 of 200 racing redemptions got the offer, 200/200 replays matched across a mid-load publish, line sums exact on every quote, invariants held with a replica killed mid-load, and **p95 29.4 ms at 200 quotes/s** (p50 18.6, p99 37.0; 30-line carts, 500 rules, 6,000 quotes in 30 s). Blind runs on unseen seeds: `npm run blind` passed on 4 seeds (18,000 oracle-checked carts, 2,200 large carts); the load test on 3 unseen seeds gave p95 33.5, 26.6 and 29.2 ms at 200/s with every invariant held. Postgres restarted during a 200/s run: 24 requests got a 500 while it was down, both replicas stayed up and reconnected, replays matched and every invariant held.
 
 ## Layout
 
