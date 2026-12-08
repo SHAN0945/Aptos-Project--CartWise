@@ -11,7 +11,7 @@
 
 Ties: lower total, then higher-priority rules, then lower rule ids, then the exact unit assignment. **Evidence:** 10,000 random adversarial carts match a brute-force oracle exactly; 40 golden carts are checked against the engine, the oracle and greedy.
 
-**Latency.** Pricing never touches the database: rules are compiled once per version, and the customer facts it needs (visit number, used offers) are read before pricing starts. It runs in worker threads, so the event loop only does I/O. At 200 quotes/s the limit was total CPU, so the fixes came from CPU profiles: match stackable rules once per cart, not at every leaf; compare tie-break keys in place instead of building them at every tying leaf; sort leaf rules once per cart; and a node budget of 200, which costs 0.1 points of savings for 2.5x less search CPU. Each fix was checked to leave every price and trace unchanged. Result: about 5 ms per 30-line cart, and p95 29 ms at 200 quotes/s end to end (README).
+**Latency.** Pricing never touches the database: rules are compiled once per version, and the customer facts it needs (visit number, used offers) are read before pricing starts. It runs in worker threads, so the event loop only does I/O. At 200 quotes/s the limit was total CPU, so the fixes came from CPU profiles: match stackable rules once per cart, not at every leaf; compare tie-break keys in place instead of building them at every tying leaf; sort leaf rules once per cart; a node budget of 200, which costs 0.1 points of savings for 2.5x less search CPU; and two pricing threads per replica, since more only fought Postgres for cores. Each engine fix was checked to leave every price and trace unchanged. Result: about 5 ms per 30-line cart, and p95 25–29 ms at 200 quotes/s end to end (README).
 
 **Where a once-per-30-days claim is reserved.** Only at checkout, inside the order's transaction. Quoting is read-only and reserves nothing, so an **abandoned quote holds nothing back** and simply expires after 15 minutes.
 
@@ -23,7 +23,7 @@ Ties: lower total, then higher-priority rules, then lower rule ids, then the exa
  client ──> nginx :8088 ──┬──> app1 ─┐   each app (Node):
   (round robin; a failed  └──> app2 ─┤     api/      Fastify routes, zod validation
    replica is skipped 2 s)            │     store/    transactions, advisory locks, rule-set cache
-                                      │     pricing/  worker-thread pool (4), bounded queue
+                                      │     pricing/  worker-thread pool (2), bounded queue
                                       │       └─ engine/  pure: index, split, search, spread, trace
                                       └──> Postgres: rule_sets, quotes, orders, claims, returns
  harness/ (separate): generator, golden pack, brute-force oracle, load + invariant checker, verify
@@ -72,4 +72,4 @@ Ties: lower total, then higher-priority rules, then lower rule ids, then the exa
 - Rule start and end dates (publish a new version instead); partial-quantity returns.
 - Releasing a claim on return: kept, so buy, return, buy again cannot reuse an offer.
 - Idempotency keys on returns: a retried return gets `409 line_already_returned` (never a double refund).
-- **Risk that remains:** on carts above about 40 units the search seldom finishes, so the price is the best found, not a proven optimum; and latency headroom on one laptop is modest (p95 38 ms at 250 quotes/s, saturation by 300/s), so production would size replicas for peak load.
+- **Risk that remains:** on carts above about 40 units the search seldom finishes, so the price is the best found, not a proven optimum; and latency headroom on one laptop is limited (p95 36 ms at 250 quotes/s, 67 ms at 300/s), so production would size replicas for peak load.

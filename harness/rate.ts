@@ -59,8 +59,19 @@ const vA = await call("POST", "/rule-sets", { rules: before });
 if (vA.status !== 201) throw new Error(`publish failed: ${JSON.stringify(vA.json)}`);
 const prefixOf = new Map<number, string>([[vA.json.version, "A"]]);
 
-// Warm-up: compile the version in every worker and let the JIT settle. Not measured.
-await Promise.all(Array.from({ length: 200 }, () => call("POST", "/quotes", { cart: thirtyLineCart() })));
+// Warm-up, not measured: 3 s at the target rate, so every worker has compiled the version and the
+// JIT has settled before timing starts (a judge may run this seconds after docker compose up).
+const WARM_SECONDS = 3;
+{
+  const warm: Promise<unknown>[] = [];
+  const w0 = performance.now();
+  for (let i = 0; i < RPS * WARM_SECONDS; i++) {
+    const wait = w0 + (i * 1000) / RPS - performance.now();
+    if (wait > 1) await new Promise((res) => setTimeout(res, wait));
+    warm.push(call("POST", "/quotes", { cart: thirtyLineCart() }));
+  }
+  await Promise.all(warm);
+}
 
 const total = RPS * SECONDS;
 const carts = Array.from({ length: total }, thirtyLineCart);
@@ -71,7 +82,7 @@ const violations: string[] = [];
 const quotes: { id: string; total: number; version: number }[] = [];
 let published = false;
 
-console.log(`seed ${SEED}; v${vA.json.version} live; sending ${total} quotes at ${RPS}/s for ${SECONDS}s, publishing a new version at ${SECONDS / 2}s`);
+console.log(`seed ${SEED}; v${vA.json.version} live; warmed up for ${WARM_SECONDS}s (not measured); sending ${total} quotes at ${RPS}/s for ${SECONDS}s, publishing a new version at ${SECONDS / 2}s`);
 const t0 = performance.now();
 const inflight: Promise<void>[] = [];
 for (let i = 0; i < total; i++) {

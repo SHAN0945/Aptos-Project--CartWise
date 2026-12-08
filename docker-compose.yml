@@ -26,9 +26,14 @@ services:
     environment:
       DATABASE_URL: postgres://pricing:pricing@db:5432/pricing
       REPLICA_ID: app1
-      # Both replicas, Postgres and nginx share one host. On 12 cores, 4 workers per replica gave the most
-      # throughput (harness/load.ts: 2 -> 86, 3 -> 105, 4 -> 112, 5 -> ~100 journeys/s).
-      PRICING_WORKERS: ${PRICING_WORKERS:-4}
+      # warn: errors and lost database connections only. At info every request logs two lines, about
+      # 40,000 lines in one verify run, flooding an attached docker compose up. LOG_LEVEL=info to see them.
+      LOG_LEVEL: ${LOG_LEVEL:-warn}
+      # Pricing threads per replica. Both replicas, Postgres and nginx share one host, and extra threads
+      # mostly fight them for cores. p95 at 200/s, harness/rate.ts, 12 logical cores:
+      #   1 -> 31 ms (saturates by 250/s), 2 -> 24 ms, 3 -> 26 ms, 4 -> 31-43 ms, 6 -> 26-38 ms
+      # and at 300/s: 2 -> 67 ms, 4 -> 141 ms. Fewer threads also suit hosts with fewer cores.
+      PRICING_WORKERS: ${PRICING_WORKERS:-2}
     depends_on:
       db:
         condition: service_healthy
@@ -38,7 +43,8 @@ services:
     environment:
       DATABASE_URL: postgres://pricing:pricing@db:5432/pricing
       REPLICA_ID: app2
-      PRICING_WORKERS: ${PRICING_WORKERS:-4}
+      LOG_LEVEL: ${LOG_LEVEL:-warn}
+      PRICING_WORKERS: ${PRICING_WORKERS:-2}
 
   lb:
     image: nginx:1.27-alpine
