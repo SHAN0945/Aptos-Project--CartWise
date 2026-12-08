@@ -68,6 +68,7 @@ Ties: lower total, then higher-priority rules, then lower rule ids, then the exa
 
 ## 7. Deliberately left out
 
+- A UI or dashboard. The brief is an engine behind an API; the trace answers "why this price", and replay answers "why that price three months ago".
 - Authentication, and who may publish rules.
 - Rule start and end dates (publish a new version instead); partial-quantity returns.
 - Releasing a claim on return: kept, so buy, return, buy again cannot reuse an offer.
