@@ -2,7 +2,7 @@ import { matches, multiEligible, multiSize, singleSaving } from "./applications.
 import { orderAmount } from "./leaf.js";
 import { spread } from "./money.js";
 import type { CompiledRule, CompiledRuleSet, MultiRule, OrderRule, SingleRule } from "./rules.js";
-import { branchAndBound, greedy, type Problem, type Solution } from "./search.js";
+import { branchAndBound, candidateApps, greedy, improveByBans, type Problem, type Solution } from "./search.js";
 import type { Cart, PricingContext, Unit } from "./types.js";
 
 export interface QuoteLine {
@@ -38,15 +38,17 @@ export interface PriceResult {
     version: number;
     applied: AppliedEntry[];
     rejected: RejectedEntry[];
-    search: { nodes: number; complete: boolean };
+    search: { passes: number; nodes: number; complete: boolean };
   };
 }
 
 export interface PriceOptions {
   nodeBudget?: number;
+  passBudget?: number;
 }
 
 export const DEFAULT_NODE_BUDGET = 20_000;
+export const DEFAULT_PASS_BUDGET = 40;
 
 /** Expand lines into units in canonical order: price desc, sku asc, line asc. */
 export function expandUnits(cart: Cart): Unit[] {
@@ -106,9 +108,8 @@ export function buildProblem(units: Unit[], live: readonly CompiledRule[]): Prob
       .sort((a, b) => b.saving - a.saving || b.rule.priority - a.rule.priority || (a.rule.id < b.rule.id ? -1 : 1)),
   );
   const multis = units.map((u) => multiRules.filter((r) => multiEligible(r, u)));
-  const ub = units.map((u, i) =>
-    Math.max(singles[i][0]?.saving ?? 0, ...multis[i].map((r) => multiUnitBound(r, u, units))),
-  );
+  const multiUB = units.map((u, i) => multis[i].map((r) => multiUnitBound(r, u, units)));
+  const ub = units.map((_, i) => Math.max(singles[i][0]?.saving ?? 0, ...multiUB[i]));
   const stackUB = stackables.reduce(
     (s, r) => s + units.reduce((t, u) => t + (matches(r.target, u) ? singleSaving(r, u.price) : 0), 0),
     0,
@@ -133,7 +134,7 @@ export function buildProblem(units: Unit[], live: readonly CompiledRule[]): Prob
       if (multis[i].length === 0 && uncontested && !stacked && singles[i].length > 0) fixed.push({ unit: i, ...singles[i][0] });
     });
   }
-  return { units, subtotal, singles, multis, ub, leaf: { stackables, orders }, stackUB, fixed };
+  return { units, subtotal, singles, multis, multiUB, leaf: { stackables, orders }, stackUB, fixed };
 }
 
 /**
@@ -164,9 +165,11 @@ export function priceCart(cs: CompiledRuleSet, cart: Cart, ctx: PricingContext =
     else live.push(r);
   }
   const problem = buildProblem(units, live);
-  // Greedy first: if the node budget cuts the search short, we still return something at least that good.
-  const { best, nodes, complete } = branchAndBound(problem, opts.nodeBudget ?? DEFAULT_NODE_BUDGET, greedy(problem));
-  return present(cs.version, cart, units, live, rejected, best, { nodes, complete });
+  // 1. Greedy plus local search: cheap, good on large carts, never worse than greedy.
+  // 2. Branch and bound from that incumbent: proves the optimum when it finishes within budget.
+  const { best: start, passes } = improveByBans(problem, candidateApps(problem), opts.passBudget ?? DEFAULT_PASS_BUDGET);
+  const { best, nodes, complete } = branchAndBound(problem, opts.nodeBudget ?? DEFAULT_NODE_BUDGET, start);
+  return present(cs.version, cart, units, live, rejected, best, { passes, nodes, complete });
 }
 
 /** The greedy baseline, priced the same way, for comparisons in tests and the harness. */
@@ -174,7 +177,7 @@ export function priceCartGreedy(cs: CompiledRuleSet, cart: Cart, ctx: PricingCon
   const units = expandUnits(cart);
   const gross = units.reduce((s, u) => s + u.price, 0);
   const live = relevantRules(cs, units).filter((r) => precheck(r, ctx, gross) === null);
-  return present(cs.version, cart, units, live, new Map(), greedy(buildProblem(units, live)), { nodes: 0, complete: true });
+  return present(cs.version, cart, units, live, new Map(), greedy(buildProblem(units, live)), { passes: 1, nodes: 0, complete: true });
 }
 
 function present(
@@ -184,7 +187,7 @@ function present(
   live: readonly CompiledRule[],
   rejected: Map<string, string>,
   best: Solution,
-  search: { nodes: number; complete: boolean },
+  search: { passes: number; nodes: number; complete: boolean },
 ): PriceResult {
   // Per-unit item savings -> per-line item discount.
   const unitSaving = new Array<number>(units.length).fill(0);

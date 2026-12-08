@@ -17,7 +17,7 @@ export interface Problem {
   subtotal: number;
   singles: { rule: SingleRule; saving: number }[][]; // per unit, non-stackable, best saving first
   multis: MultiRule[][]; // per unit
-  ub: number[]; // per unit: most any unit-level rule could save on it
+  multiUB: number[][]; // per unit, aligned with multis: most one application can save on that unit
   leaf: LeafRules;
   stackUB: number; // most all stackable rules together could save
   fixed: { unit: number; rule: SingleRule; saving: number }[]; // decided by dominance, never branched on
@@ -135,13 +135,36 @@ class State {
   private readonly owners = new Map<string, { id: string; uses: number }>();
   private readonly appCount = new Map<string, number>();
   save = 0;
-  ubLeft: number;
 
   constructor(private readonly p: Problem) {
     this.assigned = new Uint8Array(p.units.length);
     this.net = p.units.map((u) => u.price);
-    this.ubLeft = p.ub.reduce((a, b) => a + b, 0);
     for (const f of p.fixed) this.apply({ rule: f.rule, units: [f.unit], perUnit: [f.saving], saving: f.saving });
+  }
+
+  /**
+   * Most the undecided units could still save, counting only rules that are still usable.
+   * Group-aware: once a rule owns an exclusivity group, its rivals stop counting. This is what
+   * lets the search drop branches that picked the wrong owner for a group.
+   */
+  remainingUB(): number {
+    let total = 0;
+    for (let i = 0; i < this.p.units.length; i++) {
+      if (this.assigned[i]) continue;
+      let best = 0;
+      for (const o of this.p.singles[i]) {
+        if (this.canUse(o.rule)) {
+          best = o.saving; // sorted best first
+          break;
+        }
+      }
+      const ms = this.p.multis[i];
+      for (let k = 0; k < ms.length; k++) {
+        if (this.p.multiUB[i][k] > best && this.canUse(ms[k])) best = this.p.multiUB[i][k];
+      }
+      total += best;
+    }
+    return total;
   }
 
   canUse(r: SingleRule | MultiRule): boolean {
@@ -155,11 +178,9 @@ class State {
   /** Mark unit i as decided with no unit-level rule. */
   skip(i: number): void {
     this.assigned[i] = 1;
-    this.ubLeft -= this.p.ub[i];
   }
   unskip(i: number): void {
     this.assigned[i] = 0;
-    this.ubLeft += this.p.ub[i];
   }
 
   apply(app: UnitApp): void {
@@ -241,7 +262,7 @@ export function branchAndBound(p: Problem, nodeBudget: number, incumbent: Soluti
     }
     if (best) {
       const sub = p.subtotal - s.save;
-      const lowerBound = sub - s.ubLeft - p.stackUB - orderUB(p.leaf.orders, sub);
+      const lowerBound = sub - s.remainingUB() - p.stackUB - orderUB(p.leaf.orders, sub);
       if (lowerBound > best.total) return;
     }
 
@@ -282,29 +303,60 @@ export function branchAndBound(p: Problem, nodeBudget: number, incumbent: Soluti
   return { best: best!, nodes, complete };
 }
 
-/**
- * Baseline: repeatedly apply the single application with the biggest saving.
- * Used by tests and the harness to show where greedy goes wrong; not used for pricing.
- */
-export function greedy(p: Problem): Solution {
+/** Every application available on the starting cart, biggest saving first. Enumerated once. */
+export function candidateApps(p: Problem): UnitApp[] {
   const s = new State(p);
-  for (;;) {
-    let pick: UnitApp | null = null;
-    for (let i = 0; i < p.units.length; i++) {
-      if (s.assigned[i]) continue;
-      for (const { rule, saving } of p.singles[i]) {
-        if (s.canUse(rule) && (!pick || saving > pick.saving)) pick = { rule, units: [i], perUnit: [saving], saving };
-      }
-      for (const r of p.multis[i]) {
-        if (!s.canUse(r)) continue;
-        for (const c of anchoredApplications(p, s.assigned, r, i)) {
-          if (!pick || c.ev.saving > pick.saving) pick = { rule: r, units: c.units, perUnit: c.ev.perUnit, saving: c.ev.saving };
-        }
+  const cands: UnitApp[] = [];
+  for (let i = 0; i < p.units.length; i++) {
+    if (s.assigned[i]) continue;
+    for (const { rule, saving } of p.singles[i]) cands.push({ rule, units: [i], perUnit: [saving], saving });
+    for (const r of p.multis[i]) {
+      for (const c of anchoredApplications(p, s.assigned, r, i)) {
+        cands.push({ rule: r, units: c.units, perUnit: c.ev.perUnit, saving: c.ev.saving });
       }
     }
-    if (!pick) break;
-    s.apply(pick);
+  }
+  return cands.sort((a, b) => b.saving - a.saving); // stable: ties keep unit order
+}
+
+/**
+ * Greedy: take candidates biggest saving first, skipping any that clash with what is already
+ * taken or use a banned rule. With no bans this is the baseline that goes wrong on adversarial carts.
+ */
+export function greedyPass(p: Problem, cands: readonly UnitApp[], banned: ReadonlySet<string>): Solution {
+  const s = new State(p);
+  for (const c of cands) {
+    if (!banned.has(c.rule.id) && c.units.every((i) => !s.assigned[i]) && s.canUse(c.rule)) s.apply(c);
   }
   for (let i = 0; i < p.units.length; i++) if (!s.assigned[i]) s.skip(i);
   return s.bestLeaf(null)!;
+}
+
+export const greedy = (p: Problem): Solution => greedyPass(p, candidateApps(p), new Set());
+
+/**
+ * Local search for large carts: greedy's typical mistake is one rule grabbing units another rule
+ * would use better. Try banning each applied unit-level rule in turn; keep any ban that lowers the
+ * best solution, and repeat. `maxPasses` bounds the work; each pass is one linear greedy run.
+ */
+export function improveByBans(p: Problem, cands: readonly UnitApp[], maxPasses: number): { best: Solution; passes: number } {
+  let banned = new Set<string>();
+  let best = greedyPass(p, cands, banned);
+  let passes = 1;
+  for (let improved = true; improved && passes < maxPasses; ) {
+    improved = false;
+    const appliedIds = [...new Set(best.apps.map((a) => a.rule.id))].sort();
+    for (const id of appliedIds) {
+      if (passes++ >= maxPasses) break;
+      const trial = new Set(banned).add(id);
+      const sol = greedyPass(p, cands, trial);
+      if (compareSolutions(sol, best) < 0) {
+        best = sol;
+        banned = trial;
+        improved = true;
+        break;
+      }
+    }
+  }
+  return { best, passes };
 }
