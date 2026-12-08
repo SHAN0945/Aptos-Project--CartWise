@@ -10,7 +10,8 @@
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test:db": "tsx harness/test-db.ts",
-    "verify": "tsx harness/verify.ts"
+    "verify": "tsx harness/verify.ts",
+    "blind": "tsx harness/blind.ts"
   },
   "dependencies": {
     "fastify": "^5.12.8",

@@ -1,6 +1,6 @@
 /**
  * Fixed-rate quote load against the deployed stack, with a rule-set publish half-way through.
- * Usage: npx tsx harness/rate.ts [rps=200] [seconds=30] [base=http://localhost:8088]
+ * Usage: [SEED=n] npx tsx harness/rate.ts [rps=200] [seconds=30] [base=http://localhost:8088]
  *
  * Requests are sent on a fixed schedule (open loop), not one after another, so a slow server
  * shows up as latency instead of quietly lowering the request rate.
@@ -19,7 +19,9 @@ const RPS = Number(process.argv[2] ?? 200);
 const SECONDS = Number(process.argv[3] ?? 30);
 const BASE = process.argv[4] ?? "http://localhost:8088";
 
-const r = rng(2026);
+// SEED picks a different catalogue, rule sets and carts (blind runs); the default keeps runs comparable.
+const SEED = Number(process.env.SEED ?? 2026);
+const r = rng(SEED);
 const cat = catalogue(r, 400, 40);
 const ruleSet = (prefix: string) => realisticRules(r, cat, 500, 40).map((x) => ({ ...x, id: `${prefix}-${x.id}` }));
 const before = ruleSet("A");
@@ -39,7 +41,9 @@ async function call(method: string, path: string, body?: unknown) {
   } catch {
     json = { error: `non_json_${res.status}` };
   }
-  return { status: res.status, json, ms: performance.now() - t };
+  const stages: Record<string, number> = {};
+  for (const m of (res.headers.get("server-timing") ?? "").matchAll(/(\w+);dur=([\d.]+)/g)) stages[m[1]] = Number(m[2]);
+  return { status: res.status, json, ms: performance.now() - t, stages };
 }
 
 function thirtyLineCart() {
@@ -61,12 +65,13 @@ await Promise.all(Array.from({ length: 200 }, () => call("POST", "/quotes", { ca
 const total = RPS * SECONDS;
 const carts = Array.from({ length: total }, thirtyLineCart);
 const lat: number[] = [];
+const stageMs = new Map<string, number[]>(); // server-side time per stage, from Server-Timing
 const errors = new Map<string, number>();
 const violations: string[] = [];
 const quotes: { id: string; total: number; version: number }[] = [];
 let published = false;
 
-console.log(`v${vA.json.version} live; sending ${total} quotes at ${RPS}/s for ${SECONDS}s, publishing a new version at ${SECONDS / 2}s`);
+console.log(`seed ${SEED}; v${vA.json.version} live; sending ${total} quotes at ${RPS}/s for ${SECONDS}s, publishing a new version at ${SECONDS / 2}s`);
 const t0 = performance.now();
 const inflight: Promise<void>[] = [];
 for (let i = 0; i < total; i++) {
@@ -85,6 +90,7 @@ for (let i = 0; i < total; i++) {
   inflight.push(
     call("POST", "/quotes", { customerId: `c${i % 50}`, cart: carts[i] }).then((q) => {
       lat.push(q.ms);
+      for (const [k, v] of Object.entries(q.stages)) (stageMs.get(k) ?? stageMs.set(k, []).get(k)!).push(v);
       if (q.status !== 201) {
         errors.set(`${q.status} ${q.json.error}`, (errors.get(`${q.status} ${q.json.error}`) ?? 0) + 1);
         return;
@@ -123,6 +129,8 @@ const pct = (p: number) => lat[Math.min(lat.length - 1, Math.floor((p / 100) * l
 const p95 = Number(pct(95));
 console.log(`sent ${total} quotes in ${secs.toFixed(1)}s (${(total / secs).toFixed(0)}/s achieved)`);
 console.log(`latency p50=${pct(50)}ms p95=${pct(95)}ms p99=${pct(99)}ms max=${lat[lat.length - 1].toFixed(1)}ms`);
+const stagePct = (xs: number[], p: number) => xs.sort((a, b) => a - b)[Math.min(xs.length - 1, Math.floor((p / 100) * xs.length))].toFixed(1);
+console.log(`server stages p50/p95: ${[...stageMs].map(([k, xs]) => `${k} ${stagePct(xs, 50)}/${stagePct(xs, 95)}ms`).join(", ")}`);
 console.log(`versions seen: ${byVersion.map((v) => `v${v}`).join(", ")}; replayed ${replayed}/${sample.length} with matching totals and traces`);
 if (errors.size) console.log("errors:", Object.fromEntries(errors));
 console.log(`${p95 < 50 ? "PASS" : "FAIL"} p95 ${p95}ms (target < 50ms at ${RPS}/s)`);

@@ -80,6 +80,7 @@ export interface Target {
 
 interface Base {
   id: string;
+  ord: number; // position in id order within its rule set: comparing ords compares ids
   priority: number;
   group?: string;
   limitDays?: number;
@@ -128,7 +129,7 @@ export interface CompiledRuleSet {
 const toTarget = (t: RawTarget): Target => ({ skus: new Set(t.skus), categories: new Set(t.categories) });
 
 function compileRule(r: Rule): CompiledRule {
-  const base: Base = { id: r.id, priority: r.priority, group: r.group, limitDays: r.oncePerCustomerDays };
+  const base: Base = { id: r.id, ord: -1, priority: r.priority, group: r.group, limitDays: r.oncePerCustomerDays };
   switch (r.type) {
     case "percent_off":
       return { ...base, kind: "single", target: toTarget(r.target), percent: r.percent, stackable: r.stackable };
@@ -165,6 +166,7 @@ function compileRule(r: Rule): CompiledRule {
  */
 export function compileRuleSet(version: number, input: unknown): CompiledRuleSet {
   const rules = ruleSetSchema.parse(input).map(compileRule).sort((a, b) => (a.id < b.id ? -1 : 1));
+  rules.forEach((r, i) => (r.ord = i));
   const bySku = new Map<string, CompiledRule[]>();
   const byCategory = new Map<string, CompiledRule[]>();
   const orderRules: OrderRule[] = [];

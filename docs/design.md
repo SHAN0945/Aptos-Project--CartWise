@@ -7,11 +7,11 @@
 1. **Indexes** rules by sku and category when a version is published, so a cart only touches rules that mention it.
 2. **Splits** the cart into parts that cannot affect each other (`engine/parts.ts`): units linked by a multi-unit rule or a shared group. Search cost becomes the sum over parts, not the product. The split is used only when it provably keeps the optimum; a 600-cart test compares it with the full search.
 3. **Greedy, then local search:** ban one applied rule at a time and rerun greedy, keeping any ban that lowers the total. Never worse than greedy.
-4. **Branch and bound** from that answer, with a group-aware upper bound, symmetry breaking for identical units, and dominance for uncontested units. Stops after a **node budget** (500), not a time limit, so the same input always gives the same answer on any machine. `trace.search.complete` says whether the optimum was proven.
+4. **Branch and bound** from that answer, with a group-aware upper bound, symmetry breaking for identical units, and dominance for uncontested units. Stops after a **node budget** (200), not a time limit, so the same input always gives the same answer on any machine. `trace.search.complete` says whether the optimum was proven.
 
 Ties: lower total, then higher-priority rules, then lower rule ids, then the exact unit assignment. **Evidence:** 10,000 random adversarial carts match a brute-force oracle exactly; 40 golden carts are checked against the engine, the oracle and greedy.
 
-**Latency.** Pricing never touches the database: rules are compiled once per version, and the customer facts it needs (visit number, used offers) are read before pricing starts. It runs in worker threads, so the event loop only does I/O. A CPU profile showed two-thirds of the time going to re-matching stackable rules at every search leaf; precomputing those matches per cart halved engine time (60-unit cart: p50 8.5 ms, p95 21 ms).
+**Latency.** Pricing never touches the database: rules are compiled once per version, and the customer facts it needs (visit number, used offers) are read before pricing starts. It runs in worker threads, so the event loop only does I/O. At 200 quotes/s the limit was total CPU, so the fixes came from CPU profiles: match stackable rules once per cart, not at every leaf; compare tie-break keys in place instead of building them at every tying leaf; sort leaf rules once per cart; and a node budget of 200, which costs 0.1 points of savings for 2.5x less search CPU. Each fix was checked to leave every price and trace unchanged. Result: about 5 ms per 30-line cart, and p95 29 ms at 200 quotes/s end to end (README).
 
 **Where a once-per-30-days claim is reserved.** Only at checkout, inside the order's transaction. Quoting is read-only and reserves nothing, so an **abandoned quote holds nothing back** and simply expires after 15 minutes.
 
@@ -72,4 +72,4 @@ Ties: lower total, then higher-priority rules, then lower rule ids, then the exa
 - Rule start and end dates (publish a new version instead); partial-quantity returns.
 - Releasing a claim on return: kept, so buy, return, buy again cannot reuse an offer.
 - Idempotency keys on returns: a retried return gets `409 line_already_returned` (never a double refund).
-- **Risk that remains:** on carts above about 40 units the search seldom finishes, so the price is the best found, not a proven optimum; and p95 under 50 ms at 200 requests/s was not reached on one shared laptop (README, Known limits).
+- **Risk that remains:** on carts above about 40 units the search seldom finishes, so the price is the best found, not a proven optimum; and latency headroom on one laptop is modest (p95 38 ms at 250 quotes/s, saturation by 300/s), so production would size replicas for peak load.

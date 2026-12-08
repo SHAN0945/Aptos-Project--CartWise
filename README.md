@@ -47,11 +47,12 @@ curl -X POST localhost:8088/orders -H 'content-type: application/json' -d '{"quo
 | `npm test` | Engine: 10,000 random carts vs a brute-force oracle, 40 golden carts, split vs whole search, property-based spread tests. Postgres tests are skipped |
 | `npm run test:db` | Everything, plus API tests on real Postgres with two in-process replicas: 200-way redemption race, concurrent checkouts, returns, publishes, replay, simulation. Starts a throwaway Postgres on port 55432 |
 | `npm run verify -- [--rps 200] [--seconds 30] [--chaos]` | Against `docker compose up`: golden pack via the API, 1,000 identical quotes, 200 concurrent redemptions, mid-load publish + 200 replays, exact line sums, p95 at the target rate; `--chaos` kills and restarts a replica during a load run |
+| `npm run blind -- [--seed N]` | The engine on data nothing was tuned on: fresh random seeds each run (printed, replayable), shipping defaults. 3,000 small carts against the brute-force oracle, 400 large carts (1–60 lines, 50–800 rules) checked for exact line sums, never worse than greedy, identical repeat pricing, and the same total with cart lines shuffled. `SEED=n npx tsx harness/rate.ts` does the same for the load test |
 | `npx tsx harness/rate.ts [rps] [seconds]` | Fixed-rate quote load (30-line carts, 500 rules) with a publish half-way |
 | `npx tsx harness/load.ts [journeys] [concurrency]` | Quote, checkout, retry and return journeys, with an invariant checker |
 | `npx tsx harness/bench.ts`, `harness/budget.ts` | In-process engine latency; missed savings vs search budget |
 
-Last `npm run verify -- --chaos` on the development laptop: every correctness check passed (40/40 golden carts, 1 distinct result over 1,000 quotes, exactly 1 of 200 racing redemptions got the offer, 200/200 replays matched across a mid-load publish, invariants held with a replica killed mid-load). The p95 check did not pass; see below.
+Last `npm run verify -- --chaos` on the development laptop (12 logical cores, everything on one machine): 7/7 checks passed. 40/40 golden carts, 1 distinct result over 1,000 quotes, exactly 1 of 200 racing redemptions got the offer, 200/200 replays matched across a mid-load publish, line sums exact on every quote, invariants held with a replica killed mid-load, and **p95 29.4 ms at 200 quotes/s** (p50 18.6, p99 37.0; 30-line carts, 500 rules, 6,000 quotes in 30 s). Blind runs on unseen seeds: `npm run blind` passed on 4 seeds (18,000 oracle-checked carts, 2,200 large carts); the load test on 3 unseen seeds gave p95 33.5, 26.6 and 29.2 ms at 200/s with every invariant held.
 
 ## Layout
 
@@ -67,15 +68,21 @@ Last `npm run verify -- --chaos` on the development laptop: every correctness ch
 
 ## Known limits
 
-- **p95 under 50 ms at 200 requests/s is not met on one laptop.** Everything shares 12 logical cores: two replicas, Postgres, nginx and the load generator. Measured with `harness/rate.ts` (30-line carts of about 60 units, 500 rules): p95 about 50–90 ms at 60 requests/s (it varies run to run on a shared laptop), 125 ms at 100/s; at 150/s and above the CPU saturates and requests queue. The engine itself takes p50 8.5 ms, p95 21 ms per cart when the machine is idle. Under load the same work takes about 30 ms, because the CPU is shared; Docker Desktop's port forwarding adds about 5 ms per request. Profile and fix so far: re-matching stackable rules at every search leaf took two-thirds of CPU time; precomputing it per cart halved engine time. Every correctness invariant held at every rate tried.
-- **Where a quote's time goes.** `POST /quotes` returns a `Server-Timing` header (`read`, `price`, `write`). Measured one quote at a time on the stack (30-line cart, 500 rules, 250 quotes): read 1.4 / 2.5 ms, price 10.6 / 28.4 ms, write 2.6 / 3.9 ms (p50 / p95). The client saw 26.9 / 46.0 ms, so about 12 ms per request is outside the server stages: Docker Desktop port forwarding, nginx and serialising an 11.5 KB response with its trace. Pricing is the stage to cut; the next fix is in "Next steps".
-- **Optimality is proven only when the search finishes.** Small and medium carts finish (all golden carts, all oracle carts). On carts above about 40 units the 500-node budget usually runs out, and the price is the best found: never worse than greedy plus local search. `trace.search.complete` says which.
+- **Latency headroom is modest on one laptop.** p95 at `harness/rate.ts` (30-line carts, 500 rules): 29 ms at 200/s, 38 ms at 250/s; at 300/s the CPU saturates and requests queue (p95 about 1 s). Two replicas, Postgres, nginx and the load generator share 12 logical cores, and results move by several ms with whatever else the laptop is doing. `POST /quotes` returns a `Server-Timing` header (`read`, `price`, `write`); at 200/s they were p50/p95 1.5/2.7, 6.8/12.2 and 3.1/5.0 ms. The rest of the client's time is nginx, Docker Desktop's port forwarding and the 11 KB response with its trace.
+- **How the target was reached: profile, fix, measure.** At 200/s the bottleneck was total CPU, not one slow step: pricing needed more cores than the machine had, so requests queued (p95 1.4 s). Each fix below came from a CPU profile of the engine (`node --cpu-prof` over `harness/bench.ts`), and each was checked to leave every price, rule and trace unchanged by hashing the output of 500 carts before and after.
+  1. Stackable rules were re-matched against every unit at every search leaf (two-thirds of CPU). Matched once per cart instead.
+  2. Leaves that tie the best total (about 80% of them) built a full tie-break key with strings and copies (39% of CPU). Now compared in place against the incumbent's key, read off lists the search keeps up to date; the full key is built only for a new best.
+  3. Leaf evaluation sorted the picked rules and kept values in maps (20%). Rules are now sorted once per cart, values kept in arrays.
+  4. Node budget 500 → 200: 2.5x less search CPU for 0.1 points of savings on 30-line carts (table in `app/src/engine/price.ts`, from `harness/budget.ts`).
+  5. Smaller: nginx reuses upstream connections; quote JSON is stored with lz4 rather than pglz compression.
+  Engine time per 30-line cart went from p50 8.5 ms / mean 12 ms to mean about 5 ms.
+- **Optimality is proven only when the search finishes.** Small and medium carts finish (all golden carts, all oracle carts). On carts above about 40 units the 200-node budget usually runs out, and the price is the best found: never worse than greedy plus local search. `trace.search.complete` says which.
 - Returns are whole lines only; once-per-30-days claims are not released on return.
 - No authentication, and no rule start or end dates.
 
 ## With another week
 
 - Run replicas, Postgres and the load generator on separate hosts and re-measure; then size workers per core.
-- Make the search bound incremental and evaluate leaves without allocating, the next hot spots in the profile. A tighter bound would also let more large carts finish, proving the optimum.
+- A tighter, incremental search bound: it would let more large carts finish within the node budget, proving the optimum, and cut CPU per quote further. Leaf evaluation is still the largest item in the profile (about a quarter of engine time).
 - Cache quotes by (version, cart, customer context) for repeated identical carts.
 - Rule start and end dates, partial-quantity returns, idempotency keys on returns.

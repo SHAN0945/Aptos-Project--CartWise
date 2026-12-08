@@ -52,10 +52,15 @@ export interface PriceOptions {
 }
 
 /**
- * Measured with harness/budget.ts (500 rules, 60 carts per size): above 500 nodes no cart size found
- * extra savings often enough to pay for it, while 30-line p95 grew from ~37 ms to ~1.5 s at 20k.
+ * Measured on 150 30-line carts with 500 rules, against a 20k-node reference (harness/budget.ts):
+ *   nodes   mean ms   savings missed
+ *     0       3.8        1.04%
+ *   200       4.9        0.55%
+ *   500      12.2        0.45%
+ * 500 nodes costs 2.5x the CPU of 200 for 0.1 points of savings, and CPU is what limits
+ * throughput at 200 quotes/s. Small carts finish (prove the optimum) well inside 200 nodes.
  */
-export const DEFAULT_NODE_BUDGET = 500;
+export const DEFAULT_NODE_BUDGET = 200;
 export const DEFAULT_PASS_BUDGET = 40;
 
 /** Expand lines into units in canonical order: price desc, sku asc, line asc. */
@@ -107,7 +112,9 @@ export function buildProblem(units: Unit[], live: readonly CompiledRule[], offse
     .filter((r): r is SingleRule => r.kind === "single" && r.stackable)
     .sort((a, b) => b.priority - a.priority || (a.id < b.id ? -1 : 1));
   const multiRules = live.filter((r): r is MultiRule => r.kind === "bxgy" || r.kind === "bundle");
-  const orders = live.filter((r): r is OrderRule => r.kind === "order");
+  const orders = live
+    .filter((r): r is OrderRule => r.kind === "order")
+    .sort((a, b) => b.priority - a.priority || (a.id < b.id ? -1 : 1)); // the order leaf rules apply in
 
   const singles = units.map((u) =>
     singleRules

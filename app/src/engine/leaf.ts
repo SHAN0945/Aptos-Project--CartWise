@@ -14,7 +14,7 @@ import type { Unit } from "./types.js";
  */
 export interface LeafRules {
   stackables: SingleRule[]; // sorted priority desc, id asc
-  orders: OrderRule[];
+  orders: OrderRule[]; // sorted priority desc, id asc
   /**
    * Indices of the units each stackable matches. Fixed for a cart, so computed once: the search
    * evaluates thousands of leaves, and rescanning every unit per rule per leaf was ~2/3 of pricing
@@ -43,59 +43,63 @@ export function orderAmount(r: OrderRule, base: number): number {
 type LeafRule = SingleRule | OrderRule;
 const byPriorityThenId = (a: LeafRule, b: LeafRule) => b.priority - a.priority || (a.id < b.id ? -1 : 1);
 
+/**
+ * Pick and apply the leaf rules. Both lists are pre-sorted by priority desc, id asc, which is
+ * the order picked rules apply in; so no per-leaf sort, and values live in arrays, not maps.
+ */
 export function evaluateLeaf(
   units: readonly Unit[],
   unitNet: readonly number[],
   owners: ReadonlyMap<string, unknown>,
   leaf: LeafRules,
 ): LeafResult {
-  const base = unitNet.reduce((a, b) => a + b, leaf.offset);
-  const value = new Map<LeafRule, number>();
-  const stackIdx = new Map<SingleRule, number[]>();
-  leaf.stackables.forEach((r, k) => {
-    const idx = leaf.stackUnits[k];
-    stackIdx.set(r, idx);
+  let base = leaf.offset;
+  for (const v of unitNet) base += v;
+  const { stackables, orders, stackUnits } = leaf;
+  const sv = new Array<number>(stackables.length);
+  for (let k = 0; k < stackables.length; k++) {
     let v = 0;
-    for (const i of idx) v += singleSaving(r, unitNet[i]);
-    value.set(r, v);
-  });
-  for (const r of leaf.orders) value.set(r, orderAmount(r, base));
-
-  // Pick: all ungrouped with value; per free group the best (value desc, priority desc, id asc).
-  const picked: LeafRule[] = [];
-  const groupBest = new Map<string, LeafRule>();
-  for (const [r, v] of value) {
-    if (v <= 0) continue;
-    if (!r.group) picked.push(r);
-    else if (!owners.has(r.group)) {
-      const cur = groupBest.get(r.group);
-      if (!cur || v > value.get(cur)! || (v === value.get(cur)! && byPriorityThenId(r, cur) < 0)) groupBest.set(r.group, r);
-    }
+    for (const i of stackUnits[k]) v += singleSaving(stackables[k], unitNet[i]);
+    sv[k] = v;
   }
-  picked.push(...groupBest.values());
-  picked.sort(byPriorityThenId);
+  const ov = orders.map((r) => orderAmount(r, base));
+
+  // Per free group, the best rule: value desc, then priority desc, id asc. Owned groups get none.
+  let groupBest: Map<string, { rule: LeafRule; v: number }> | null = null;
+  const offer = (rule: LeafRule, v: number) => {
+    if (v <= 0 || !rule.group || owners.has(rule.group)) return;
+    groupBest ??= new Map();
+    const cur = groupBest.get(rule.group);
+    if (!cur || v > cur.v || (v === cur.v && byPriorityThenId(rule, cur.rule) < 0)) groupBest.set(rule.group, { rule, v });
+  };
+  stackables.forEach((r, k) => offer(r, sv[k]));
+  orders.forEach((r, k) => offer(r, ov[k]));
+  const picked = (rule: LeafRule, v: number) =>
+    v > 0 && (!rule.group || (groupBest !== null && groupBest.get(rule.group)?.rule === rule));
 
   // Apply, capping so no unit and no order goes below zero.
   const net = unitNet.slice();
   const stacks: LeafResult["stacks"] = [];
-  for (const r of picked) {
-    if (r.kind !== "single") continue;
+  for (let k = 0; k < stackables.length; k++) {
+    const r = stackables[k];
+    if (!picked(r, sv[k])) continue;
     const perUnit = new Array<number>(units.length).fill(0);
-    for (const i of stackIdx.get(r)!) {
+    for (const i of stackUnits[k]) {
       perUnit[i] = Math.min(singleSaving(r, unitNet[i]), net[i]);
       net[i] -= perUnit[i];
     }
     stacks.push({ rule: r, perUnit });
   }
-  let remaining = net.reduce((a, b) => a + b, leaf.offset);
-  const orders: LeafResult["orders"] = [];
-  for (const r of picked) {
-    if (r.kind !== "order") continue;
-    const amount = Math.min(value.get(r)!, remaining);
+  let remaining = leaf.offset;
+  for (const v of net) remaining += v;
+  const applied: LeafResult["orders"] = [];
+  for (let k = 0; k < orders.length; k++) {
+    if (!picked(orders[k], ov[k])) continue;
+    const amount = Math.min(ov[k], remaining);
     if (amount > 0) {
-      orders.push({ rule: r, amount });
+      applied.push({ rule: orders[k], amount });
       remaining -= amount;
     }
   }
-  return { base, total: remaining, stacks, orders };
+  return { base, total: remaining, stacks, orders: applied };
 }

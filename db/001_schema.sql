@@ -16,10 +16,12 @@ CREATE TABLE quotes (
   id          uuid        PRIMARY KEY,
   version     integer     NOT NULL REFERENCES rule_sets (version),
   customer_id text,
-  cart        jsonb       NOT NULL,
+  -- cart and result run to kilobytes each; lz4 compresses them for a fraction of default pglz's CPU
+  -- (Postgres was the second-largest CPU user at 200 quotes/s).
+  cart        jsonb       COMPRESSION lz4 NOT NULL,
   ctx         jsonb       NOT NULL,
   engine      jsonb       NOT NULL,
-  result      jsonb       NOT NULL,
+  result      jsonb       COMPRESSION lz4 NOT NULL,
   total       bigint      NOT NULL CHECK (total >= 0),
   created_at  timestamptz NOT NULL DEFAULT now(),
   expires_at  timestamptz NOT NULL

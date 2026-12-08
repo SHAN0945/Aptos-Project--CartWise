@@ -29,43 +29,99 @@ export interface Solution {
   apps: UnitApp[];
   leaf: LeafResult;
   prios: number[]; // priorities of applied rules, desc
-  ids: string; // applied rule ids, sorted
+  ords: number[]; // applied rules' positions in id order, ascending: compares like their ids
   sig: string; // exact assignment, for the final tie-break
 }
 
 /**
  * Total order on solutions, so the answer never depends on search order:
- * lower total; then higher-priority rules; then lower rule ids; then assignment signature.
+ * lower total; then higher-priority rules; then lower rule ids, compared one sorted id at a time
+ * (as ords, which are positions in id order); then assignment signature.
  */
-export function compareSolutions(a: Solution, b: Solution): number {
+export type SolutionKey = Pick<Solution, "total" | "prios" | "ords" | "sig">;
+
+export function compareSolutions(a: SolutionKey, b: SolutionKey): number {
   if (a.total !== b.total) return a.total - b.total;
   for (let k = 0; k < Math.min(a.prios.length, b.prios.length); k++) {
     if (a.prios[k] !== b.prios[k]) return b.prios[k] - a.prios[k];
   }
   if (a.prios.length !== b.prios.length) return a.prios.length - b.prios.length;
-  if (a.ids !== b.ids) return a.ids < b.ids ? -1 : 1;
+  for (let k = 0; k < a.ords.length; k++) if (a.ords[k] !== b.ords[k]) return a.ords[k] - b.ords[k]; // same length here
   return a.sig === b.sig ? 0 : a.sig < b.sig ? -1 : 1;
 }
 
-export function makeSolution(units: readonly Unit[], apps: readonly UnitApp[], leaf: LeafResult): Solution {
-  const rules = new Map<string, number>();
-  for (const a of apps) rules.set(a.rule.id, a.rule.priority);
-  for (const s of leaf.stacks) rules.set(s.rule.id, s.rule.priority);
-  for (const o of leaf.orders) rules.set(o.rule.id, o.rule.priority);
-  const ids = [...rules.keys()].sort();
-  const sig = [
+type RankKey = Pick<Solution, "prios" | "ords">;
+
+// rankKey's "seen this leaf" marks, by rule ord. A stamp per call avoids clearing the array.
+let seenAt = new Int32Array(1024);
+let stamp = 0;
+
+/** The tie-break key except the signature: distinct applied rules' priorities desc, and their ords. */
+function rankKey(apps: readonly UnitApp[], leaf: LeafResult): RankKey {
+  if (++stamp === 0x7fffffff) {
+    seenAt.fill(0);
+    stamp = 1;
+  }
+  const rules: { ord: number; priority: number }[] = [];
+  const see = (r: { ord: number; priority: number }) => {
+    if (r.ord >= seenAt.length) {
+      const grown = new Int32Array(Math.max(r.ord + 1, seenAt.length * 2));
+      grown.set(seenAt);
+      seenAt = grown;
+    }
+    if (seenAt[r.ord] !== stamp) {
+      seenAt[r.ord] = stamp;
+      rules.push(r);
+    }
+  };
+  for (const a of apps) see(a.rule);
+  for (const s of leaf.stacks) see(s.rule);
+  for (const o of leaf.orders) see(o.rule);
+  rules.sort((x, y) => x.ord - y.ord);
+  return { prios: rules.map((r) => r.priority).sort((x, y) => y - x), ords: rules.map((r) => r.ord) };
+}
+
+function signature(units: readonly Unit[], apps: readonly UnitApp[], leaf: LeafResult): string {
+  return [
     ...apps.map((a) => `${a.rule.id}:${a.units.map((i) => units[i].id).join(",")}`).sort(),
     ...leaf.stacks.map((s) => `+${s.rule.id}`),
     ...leaf.orders.map((o) => `$${o.rule.id}`),
   ].join("|");
+}
+
+export function makeSolution(
+  units: readonly Unit[],
+  apps: readonly UnitApp[],
+  leaf: LeafResult,
+  key: RankKey = rankKey(apps, leaf),
+  sig: string = signature(units, apps, leaf),
+): Solution {
   return {
     total: leaf.total,
     apps: apps.map((a) => ({ ...a, units: a.units.slice(), perUnit: a.perUnit.slice() })),
     leaf,
-    prios: [...rules.values()].sort((a, b) => b - a),
-    ids: ids.join(","),
+    ...key,
     sig,
   };
+}
+
+/**
+ * Same order as compareSolutions(makeSolution(units, apps, leaf), b), building only as much of
+ * the key as it takes to decide. Most leaves tie on total, and the signature is the costly part.
+ */
+function beatsIncumbent(
+  units: readonly Unit[],
+  apps: readonly UnitApp[],
+  leaf: LeafResult,
+  b: Solution,
+  compareKey: () => number = () => compareSolutions({ ...rankKey(apps, leaf), total: b.total, sig: b.sig }, b),
+): Solution | null {
+  if (leaf.total !== b.total) return leaf.total < b.total ? makeSolution(units, apps, leaf) : null;
+  const head = compareKey();
+  if (head > 0) return null;
+  if (head < 0) return makeSolution(units, apps, leaf);
+  const sig = signature(units, apps, leaf);
+  return sig < b.sig ? makeSolution(units, apps, leaf, undefined, sig) : null;
 }
 
 /**
@@ -135,6 +191,8 @@ class State {
   readonly apps: UnitApp[] = [];
   private readonly owners = new Map<string, { id: string; uses: number }>();
   private readonly appCount = new Map<string, number>();
+  private readonly distinct: (SingleRule | MultiRule)[] = []; // rules with appCount > 0, by ord
+  private readonly distinctPrios: number[] = []; // their priorities, desc
   save = 0;
 
   constructor(private readonly p: Problem) {
@@ -191,7 +249,16 @@ class State {
       if (o) o.uses++;
       else this.owners.set(r.group, { id: r.id, uses: 1 });
     }
-    this.appCount.set(r.id, (this.appCount.get(r.id) ?? 0) + 1);
+    const n = (this.appCount.get(r.id) ?? 0) + 1;
+    this.appCount.set(r.id, n);
+    if (n === 1) {
+      let at = this.distinct.length;
+      while (at > 0 && this.distinct[at - 1].ord > r.ord) at--;
+      this.distinct.splice(at, 0, r);
+      let pa = this.distinctPrios.length;
+      while (pa > 0 && this.distinctPrios[pa - 1] < r.priority) pa--;
+      this.distinctPrios.splice(pa, 0, r.priority);
+    }
     app.units.forEach((i, k) => {
       this.skip(i);
       this.net[i] -= app.perUnit[k];
@@ -207,7 +274,12 @@ class State {
       const o = this.owners.get(r.group)!;
       if (--o.uses === 0) this.owners.delete(r.group);
     }
-    this.appCount.set(r.id, this.appCount.get(r.id)! - 1);
+    const n = this.appCount.get(r.id)! - 1;
+    this.appCount.set(r.id, n);
+    if (n === 0) {
+      this.distinct.splice(this.distinct.indexOf(r), 1);
+      this.distinctPrios.splice(this.distinctPrios.indexOf(r.priority), 1);
+    }
     app.units.forEach((i, k) => {
       this.unskip(i);
       this.net[i] += app.perUnit[k];
@@ -218,9 +290,33 @@ class State {
   /** Best complete solution for the current unit assignment, or `incumbent` if none beats it. */
   bestLeaf(incumbent: Solution | null): Solution | null {
     const leaf = evaluateLeaf(this.p.units, this.net, this.owners, this.p.leaf);
-    if (incumbent && leaf.total > incumbent.total) return incumbent;
-    const sol = makeSolution(this.p.units, this.apps, leaf);
-    return !incumbent || compareSolutions(sol, incumbent) < 0 ? sol : incumbent;
+    if (!incumbent) return makeSolution(this.p.units, this.apps, leaf);
+    return beatsIncumbent(this.p.units, this.apps, leaf, incumbent, () => this.compareKey(leaf, incumbent)) ?? incumbent;
+  }
+
+  /**
+   * compareSolutions on priorities then ords, for this assignment plus `leaf` against `b`,
+   * read off the lists apply and undo maintain. Stops at the first difference, allocates little.
+   */
+  private compareKey(leaf: LeafResult, b: Solution): number {
+    const extra: { ord: number; priority: number }[] = [];
+    for (const s of leaf.stacks) if (!this.appCount.get(s.rule.id)) extra.push(s.rule);
+    for (const o of leaf.orders) if (!this.appCount.get(o.rule.id)) extra.push(o.rule);
+    const dp = this.distinctPrios;
+    const ep = extra.map((r) => r.priority).sort((x, y) => y - x);
+    const n = dp.length + ep.length;
+    for (let k = 0, i = 0, j = 0; k < Math.min(n, b.prios.length); k++) {
+      const v = j >= ep.length || (i < dp.length && dp[i] >= ep[j]) ? dp[i++] : ep[j++];
+      if (v !== b.prios[k]) return b.prios[k] - v;
+    }
+    if (n !== b.prios.length) return n - b.prios.length;
+    const d = this.distinct;
+    extra.sort((x, y) => x.ord - y.ord);
+    for (let k = 0, i = 0, j = 0; k < n; k++) {
+      const v = j >= extra.length || (i < d.length && d[i].ord < extra[j].ord) ? d[i++].ord : extra[j++].ord;
+      if (v !== b.ords[k]) return v - b.ords[k];
+    }
+    return 0;
   }
 }
 
