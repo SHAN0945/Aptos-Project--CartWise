@@ -31,7 +31,7 @@ All amounts are integer minor units (cents). The API is listed in `docs/design.m
 | `npm run test:db` | Everything, including API tests against a throwaway Postgres container it starts on port 55432 |
 | `npx tsx harness/bench.ts` | In-process engine latency: 30-line carts, 500 rules |
 | `npx tsx harness/budget.ts` | Missed savings vs latency for each search budget |
-| `npx tsx harness/load.ts` | Load and invariant run through nginx against `docker compose up` |
+| `npx tsx harness/load.ts [journeys] [concurrency]` | Load and invariant run through nginx against `docker compose up`; prints per-replica pricing time from `/metrics` |
 
 ## Layout
 
@@ -39,6 +39,7 @@ All amounts are integer minor units (cents). The API is listed in `docs/design.m
 |---|---|
 | `app/src/engine` | Pure pricing engine: rule compilation, search, spread, trace |
 | `app/src/api` | HTTP routes |
+| `app/src/pricing` | Worker-thread pool that runs the engine off the event loop |
 | `app/src/store` | Postgres access: rule-set versions, quotes, redemptions |
 | `harness/` | Data generator, brute-force oracle, benchmarks, load and invariant scripts |
 | `tests/` | Automated tests |
@@ -47,13 +48,13 @@ All amounts are integer minor units (cents). The API is listed in `docs/design.m
 ## Known limits
 
 - **Optimality is proven only when the search finishes.** Small carts finish. On most 30-line carts the 500-node budget runs out, and the answer is the best found: greedy plus local search, then improved by the search. `trace.search.complete` reports which.
-- **Throughput is CPU-bound.** Pricing runs on the event loop, at about 17 ms per 30-line cart. The two replicas together reached about 120 journeys/s (quote + checkout). At concurrency 32, quote p95 was 238 ms, mostly queueing; at concurrency 2 it was 31 ms.
+- **Throughput is CPU-bound.** Pricing runs in worker threads (`PRICING_WORKERS`, default 4 per replica in compose), at 12–13 ms per quote on an idle machine. On one 12-core host that also runs Postgres and the load generator, two replicas reached about 112 journeys/s (quote + checkout) with quote p95 267 ms. See `docs/design.md` section 6a.
 - Returns are whole lines only, and once-per-customer claims are not given back on return.
 - No authentication, and no rule start or end dates.
 
 ## With another week
 
-- Price in worker threads, or keep a compiled engine per CPU core, to remove event-loop queueing.
+- Measure capacity with replicas on separate hosts; one shared machine is the limit now.
 - Profile branch and bound: nodes on large carts cost about 0.03 ms each, and an incremental bound would cut that.
 - Rule scheduling (valid from / to) and partial-quantity returns.
 - A quote cache keyed by (version, cart, customer context) for repeated identical carts.

@@ -95,6 +95,9 @@ describe.skipIf(!url).each([0, 2])("API over Postgres, %i pricing workers", (wor
     expect(again.statusCode).toBe(200);
     expect(again.json().orderId).toBe(first.json().orderId);
     expect(first.json().total).toBe(2300);
+
+    const m = (await a.inject({ method: "GET", url: "/metrics" })).json();
+    expect(m).toMatchObject({ replica: "a", pricing: { mode: workers ? "workers" : "inline", workers, jobs: 1 } });
   });
 
   it("lets exactly one of many concurrent checkouts of the same quote create the order", async () => {

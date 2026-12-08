@@ -1,4 +1,5 @@
 import { availableParallelism } from "node:os";
+import { performance } from "node:perf_hooks";
 import { Worker } from "node:worker_threads";
 import { priceCart, type PriceOptions, type PriceResult } from "../engine/price.js";
 import { compileRuleSet, type CompiledRuleSet } from "../engine/rules.js";
@@ -10,7 +11,19 @@ import type { Cart, PricingContext } from "../engine/types.js";
  */
 export interface Pricer {
   price(version: number, rules: unknown, cart: Cart, ctx: PricingContext): Promise<PriceResult>;
+  stats(): PricerStats;
   close(): Promise<void>;
+}
+
+/** Counters since start. engineMs is time inside the engine; wallMs adds queueing and thread hand-off. */
+export interface PricerStats {
+  mode: "inline" | "workers";
+  workers: number;
+  jobs: number;
+  engineMs: number;
+  wallMs: number;
+  queued: number;
+  refused: number;
 }
 
 /** Thrown when the pricing queue is full: the caller should shed the request (503), not wait. */
@@ -25,10 +38,21 @@ export class InlinePricer implements Pricer {
   private readonly compiled = new Map<number, CompiledRuleSet>();
   constructor(private readonly opts: PriceOptions = {}) {}
 
+  private jobs = 0;
+  private ms = 0;
+
   async price(version: number, rules: unknown, cart: Cart, ctx: PricingContext): Promise<PriceResult> {
+    const t = performance.now();
     let cs = this.compiled.get(version);
     if (!cs) this.compiled.set(version, (cs = compileRuleSet(version, rules)));
-    return priceCart(cs, cart, ctx, this.opts);
+    const out = priceCart(cs, cart, ctx, this.opts);
+    this.jobs++;
+    this.ms += performance.now() - t;
+    return out;
+  }
+
+  stats(): PricerStats {
+    return { mode: "inline", workers: 0, jobs: this.jobs, engineMs: Math.round(this.ms), wallMs: Math.round(this.ms), queued: 0, refused: 0 };
   }
 
   async close(): Promise<void> {}
@@ -47,6 +71,7 @@ interface Job {
   rules: unknown;
   cart: Cart;
   ctx: PricingContext;
+  start: number;
   resolve: (r: PriceResult) => void;
   reject: (e: Error) => void;
 }
@@ -68,6 +93,10 @@ export class WorkerPricer implements Pricer {
   private readonly maxQueue: number;
   private nextId = 1;
   private closed = false;
+  private jobs = 0;
+  private engineMs = 0;
+  private wallMs = 0;
+  private refused = 0;
 
   constructor(private readonly opts: PoolOptions = {}) {
     const size = opts.size ?? Math.max(1, availableParallelism() - 1);
@@ -82,12 +111,26 @@ export class WorkerPricer implements Pricer {
   price(version: number, rules: unknown, cart: Cart, ctx: PricingContext): Promise<PriceResult> {
     if (this.closed) return Promise.reject(new Error("pricer closed"));
     return new Promise((resolve, reject) => {
-      const job: Job = { id: this.nextId++, version, rules, cart, ctx, resolve, reject };
+      const job: Job = { id: this.nextId++, version, rules, cart, ctx, start: performance.now(), resolve, reject };
       const idle = this.slots.find((s) => !s.job);
       if (idle) this.run(idle, job);
-      else if (this.queue.length >= this.maxQueue) reject(new PricerOverloaded());
-      else this.queue.push(job);
+      else if (this.queue.length >= this.maxQueue) {
+        this.refused++;
+        reject(new PricerOverloaded());
+      } else this.queue.push(job);
     });
+  }
+
+  stats(): PricerStats {
+    return {
+      mode: "workers",
+      workers: this.slots.length,
+      jobs: this.jobs,
+      engineMs: Math.round(this.engineMs),
+      wallMs: Math.round(this.wallMs),
+      queued: this.queue.length,
+      refused: this.refused,
+    };
   }
 
   async close(): Promise<void> {
@@ -104,13 +147,16 @@ export class WorkerPricer implements Pricer {
       execArgv: ts ? ["--import", "tsx"] : [],
     });
     const slot: Slot = { worker, loaded: new Set(), job: null };
-    worker.on("message", (m: { id: number; result?: PriceResult; error?: string }) => {
+    worker.on("message", (m: { id: number; result?: PriceResult; error?: string; ms: number }) => {
       const job = slot.job;
       if (!job || job.id !== m.id) return;
       slot.job = null;
       if (m.error !== undefined) job.reject(new Error(m.error));
       else {
         slot.loaded.add(job.version);
+        this.jobs++;
+        this.engineMs += m.ms;
+        this.wallMs += performance.now() - job.start;
         job.resolve(m.result!);
       }
       this.drain(slot);

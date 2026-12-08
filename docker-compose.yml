@@ -24,8 +24,9 @@ services:
     environment:
       DATABASE_URL: postgres://pricing:pricing@db:5432/pricing
       REPLICA_ID: app1
-      # Both replicas share one host: split its cores between them (12 here: 2 x (5 workers + event loop)).
-      PRICING_WORKERS: ${PRICING_WORKERS:-5}
+      # Both replicas, Postgres and nginx share one host. On 12 cores, 4 workers per replica gave the most
+      # throughput (harness/load.ts: 2 -> 86, 3 -> 105, 4 -> 112, 5 -> ~100 journeys/s).
+      PRICING_WORKERS: ${PRICING_WORKERS:-4}
     depends_on:
       db:
         condition: service_healthy
@@ -35,7 +36,7 @@ services:
     environment:
       DATABASE_URL: postgres://pricing:pricing@db:5432/pricing
       REPLICA_ID: app2
-      PRICING_WORKERS: ${PRICING_WORKERS:-5}
+      PRICING_WORKERS: ${PRICING_WORKERS:-4}
 
   lb:
     image: nginx:1.27-alpine

@@ -38,7 +38,8 @@ Ties are broken by a total order: lower total, then higher-priority rules, then 
 | Component | Responsibility |
 |---|---|
 | `engine/` | Pure function `priceCart(ruleSet, cart, ctx) -> result + trace`. No I/O. |
-| `store/store.ts` | Postgres: publishes rule sets, stores quotes, checks out, handles returns. Caches compiled rule sets by version. |
+| `pricing/` | A worker-thread pool that runs the engine off the event loop. Each worker compiles a rule-set version once, and its rules are sent to it only the first time. One job per worker; a bounded queue. |
+| `store/store.ts` | Postgres: publishes rule sets, stores quotes, checks out, handles returns. Caches each version's rules. |
 | `api/routes.ts` | HTTP and request validation (zod). |
 | nginx | Round-robin across two stateless replicas. |
 
@@ -52,6 +53,7 @@ API:
 | `GET /quotes/:id` | Read a quote |
 | `POST /orders` `{quoteId}` | Check out: 201 created, or 200 for a repeat of the same quote |
 | `GET /orders/:id` | Read an order |
+| `GET /metrics` | This replica's pricing counters: jobs, engine time, time including queueing, refusals |
 | `POST /orders/:id/returns` `{lines}` | Refund whole lines at the net paid |
 
 ## 4. Data model
@@ -96,6 +98,26 @@ Also verified end to end by `harness/load.ts` through nginx: 2,000 journeys at c
 | No rule set published | `503 no_rule_set_published` |
 | Invalid rules or cart | `400 invalid_request` with zod issues; nothing is stored |
 | Database unavailable | 500, and `/health` fails so the load balancer can see it |
+| Pricing queue full (more than 256 waiting per replica) | `503 overloaded` with `Retry-After: 1`, instead of unbounded latency |
+| Pricing worker crashes | Only its in-flight job fails (500); a fresh worker replaces it and is sent the rules again |
+| Replica killed under load | Verified with `harness/load.ts`: only requests in flight on that replica fail (502). nginx skips it for 2 s and retries refused connections on the other replica. Clients retry checkouts safely; one checkout committed just before the kill, and its retry returned the same order. All invariants held. |
+
+## 6a. Capacity
+
+Measured with `harness/load.ts` on one 12-core machine that runs everything: both replicas, Postgres, nginx and the load generator. Results:
+
+- **The thread hand-off costs about 1 ms.** At low concurrency the engine takes 12–13 ms per quote, and about 1 ms more with the hand-off included.
+- **Workers raise throughput but hit the machine's limit.** At concurrency 32, two replicas went from 56–62 journeys/s inline to 112 with 4 workers each.
+
+| Workers per replica | Journeys/s | Quote p95 |
+|---|---|---|
+| 0 (inline) | 56–62 | 514 ms |
+| 2 | 86 | 505 ms |
+| 3 | 105 | 300 ms |
+| 4 | 112 | 267 ms |
+| 5 | about 100 | 300 ms |
+
+Beyond 4 workers, per-job engine time rises (13 ms idle against 37–53 ms under load) because every process shares the same cores. On separate hosts, throughput should grow with the number of replica cores. That has not been measured here.
 
 ## 7. Deliberately left out
 
@@ -103,4 +125,4 @@ Also verified end to end by `harness/load.ts` through nginx: 2,000 journeys at c
 - Rule scheduling (start and end dates). Publish a new version instead.
 - Partial-quantity returns: returns are whole lines only.
 - Giving a once-per-customer claim back on return. Claims are kept so that buy, return and buy again cannot reuse the promotion.
-- Moving pricing off the event loop. Pricing is CPU-bound, so one Node process handles about 60 quotes/s and latency queues beyond that. The fix is worker threads or more replicas.
+- Idempotency keys on returns. A retried return after a lost response gets `409 line_already_returned`. That is safe (never a double refund), but the client then has to read the order to learn the refund.

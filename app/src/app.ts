@@ -47,6 +47,9 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}) {
     return { status: "ok", replica };
   });
 
+  // Pricing counters for this replica, for load tests and capacity checks.
+  app.get("/metrics", async () => ({ replica, pricing: pricer.stats() }));
+
   registerRoutes(app, store);
   return app;
 }

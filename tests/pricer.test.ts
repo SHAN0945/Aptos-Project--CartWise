@@ -8,7 +8,8 @@ const v1 = realisticRules(r, cat, 300, 20);
 const v2 = realisticRules(r, cat, 300, 20).map((x, i) => (i % 7 === 0 ? { ...x, oncePerCustomerDays: 7 } : x));
 const ctx = { customerId: "c", visitNumber: 2, claimedRuleIds: [] };
 
-describe("worker pricing pool", () => {
+// Workers start through tsx here, which takes a second or more when the oracle test runs alongside.
+describe("worker pricing pool", { timeout: 30_000 }, () => {
   let pool: WorkerPricer | null = null;
   afterEach(async () => {
     await pool?.close();
