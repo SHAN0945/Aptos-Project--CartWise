@@ -20,11 +20,11 @@
 ```
  client ──> nginx :8088 ──┬──> app1 ─┐   each app (Node):
   (round robin; a failed  └──> app2 ─┤     api/      Fastify routes, zod validation, /dashboard
-   replica is skipped 2 s)            │     store/    rule sets, quotes, orders (checkout, claims,
-                                      │               returns), simulation; one transaction helper
-                                      │     pricing/  worker-thread pool (2), bounded queue
-                                      │       └─ engine/  pure: index, split, search, spread, trace
-                                      └──> Postgres: rule_sets, quotes, orders, claims, returns
+   replica is skipped 2 s)           │     store/    rule sets, quotes, orders (checkout, claims,
+                                     │               returns), simulation; one transaction helper
+                                     │     pricing/  worker-thread pool (2), bounded queue
+                                     │       └─ engine/  pure: index, split, search, spread, trace
+                                     └──> Postgres: rule_sets, quotes, orders, claims, returns
  harness/ (separate): generator, golden pack, brute-force oracle, load + invariant checker, verify
 ```
 
