@@ -21,8 +21,9 @@ Ties: lower total, then higher-priority rules, then lower rule ids, then the exa
 
 ```
  client ──> nginx :8088 ──┬──> app1 ─┐   each app (Node):
-  (round robin; a failed  └──> app2 ─┤     api/      Fastify routes, zod validation
-   replica is skipped 2 s)            │     store/    transactions, advisory locks, rule-set cache
+  (round robin; a failed  └──> app2 ─┤     api/      Fastify routes, zod validation, /dashboard
+   replica is skipped 2 s)            │     store/    rule sets, quotes, orders (checkout, claims,
+                                      │               returns), simulation; one transaction helper
                                       │     pricing/  worker-thread pool (2), bounded queue
                                       │       └─ engine/  pure: index, split, search, spread, trace
                                       └──> Postgres: rule_sets, quotes, orders, claims, returns

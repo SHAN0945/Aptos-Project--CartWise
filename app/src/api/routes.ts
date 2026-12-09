@@ -52,46 +52,46 @@ export function registerRoutes(app: FastifyInstance, store: Store): void {
   app.post("/rule-sets", async (req, reply) => {
     const { rules } = publishBody.parse(req.body);
     reply.code(201);
-    return store.publish(rules);
+    return store.ruleSets.publish(rules);
   });
 
-  app.get("/rule-sets/current", async () => store.getRuleSet());
+  app.get("/rule-sets/current", async () => store.ruleSets.get());
 
-  app.get("/rule-sets/:version", async (req) => store.getRuleSet(versionParam.parse(req.params).version));
+  app.get("/rule-sets/:version", async (req) => store.ruleSets.get(versionParam.parse(req.params).version));
 
   // "What would these orders have cost under this draft?" Default window: the last 7 days.
   app.post("/simulations", async (req) => {
     const { rules, from, to } = simulateBody.parse(req.body);
-    return store.simulate(rules, from, to);
+    return store.simulations.run(rules, from, to);
   });
 
   app.post("/quotes", async (req, reply) => {
     const { customerId, cart } = quoteBody.parse(req.body);
     const timing: Record<string, number> = {};
-    const quote = await store.quote(customerId ?? null, cart, timing);
+    const quote = await store.quotes.create(customerId ?? null, cart, timing);
     // Where the time went, per stage, for load tests and browser dev tools.
     reply.header("server-timing", Object.entries(timing).map(([k, v]) => `${k};dur=${v.toFixed(1)}`).join(", "));
     reply.code(201);
     return quote;
   });
 
-  app.get("/quotes/:id", async (req) => store.getQuote(parseId(req.params, "quote_not_found")));
+  app.get("/quotes/:id", async (req) => store.quotes.get(parseId(req.params, "quote_not_found")));
 
-  app.get("/quotes/:id/replay", async (req) => store.replay(parseId(req.params, "quote_not_found")));
+  app.get("/quotes/:id/replay", async (req) => store.quotes.replay(parseId(req.params, "quote_not_found")));
 
   app.post("/orders", async (req, reply) => {
     const { quoteId } = checkoutBody.parse(req.body);
-    const { order, created } = await store.checkout(quoteId);
+    const { order, created } = await store.orders.checkout(quoteId);
     reply.code(created ? 201 : 200);
     return order;
   });
 
-  app.get("/orders/:id", async (req) => store.getOrder(parseId(req.params, "order_not_found")));
+  app.get("/orders/:id", async (req) => store.orders.get(parseId(req.params, "order_not_found")));
 
   app.post("/orders/:id/returns", async (req, reply) => {
     const id = parseId(req.params, "order_not_found");
     const { lines } = returnBody.parse(req.body);
     reply.code(201);
-    return store.returnLines(id, lines);
+    return store.orders.returnLines(id, lines);
   });
 }

@@ -3,7 +3,8 @@ import type pg from "pg";
 import { ZodError } from "zod";
 import { registerRoutes } from "./api/routes.js";
 import { createPricer, PricerOverloaded, type PoolOptions } from "./pricing/pricer.js";
-import { ApiError, Store, type StoreOptions } from "./store/store.js";
+import { ApiError } from "./store/db.js";
+import { Store, type StoreOptions } from "./store/store.js";
 
 export interface AppOptions {
   replicaId?: string;

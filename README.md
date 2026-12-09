@@ -65,7 +65,7 @@ Last `npm run verify -- --chaos`, run as a reviewer would: the zip unzipped into
 |---|---|
 | `app/src/engine` | Pure engine: rule compilation and index, cart split, search, spread, trace |
 | `app/src/pricing` | Worker-thread pool running the engine off the event loop |
-| `app/src/store` | Postgres: versions, quotes, checkout, claims, returns, simulation |
+| `app/src/store` | Postgres, one file per area: `rule-sets`, `quotes` (create, replay), `orders` (checkout, claims, returns), `simulation`, `customers`; `db` holds the transaction helper and lock spaces |
 | `app/src/api` | HTTP routes and validation; `dashboard.ts`, the optional page |
 | `harness/` | Generator, golden pack, oracle, load, rate and invariant scripts, `verify` |
 | `tests/` | Automated tests |
@@ -91,6 +91,6 @@ Last `npm run verify -- --chaos`, run as a reviewer would: the zip unzipped into
 ## With another week
 
 - Run replicas, Postgres and the load generator on separate hosts and re-measure; then size workers per core.
-- A tighter, incremental search bound: it would let more large carts finish within the node budget, proving the optimum, and cut CPU per quote further. Leaf evaluation is still the largest item in the profile (about a quarter of engine time).
+- A tighter, incremental search bound: it would let more large carts finish within the node budget, proving the optimum, and cut CPU per quote further. It would also let a truncated search report how far its price can be from the optimum; with today's bound that figure is too loose to be useful (tried: about the size of the whole discount). Leaf evaluation is still the largest item in the profile (about a quarter of engine time).
 - Cache quotes by (version, cart, customer context) for repeated identical carts.
 - Rule start and end dates, partial-quantity returns, idempotency keys on returns.
