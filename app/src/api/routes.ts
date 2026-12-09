@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { Store } from "../store/store.js";
+import { dashboardHtml } from "./dashboard.js";
 
 /** Caps keep one request's pricing work bounded: units, not lines, drive search cost. */
 export const MAX_LINES = 100;
@@ -45,6 +46,9 @@ function parseId(params: unknown, notFound: string): string {
 }
 
 export function registerRoutes(app: FastifyInstance, store: Store): void {
+  // Optional page for trying the API by hand; the service and its tests do not depend on it.
+  app.get("/dashboard", async (_req, reply) => reply.type("text/html; charset=utf-8").send(dashboardHtml));
+
   app.post("/rule-sets", async (req, reply) => {
     const { rules } = publishBody.parse(req.body);
     reply.code(201);

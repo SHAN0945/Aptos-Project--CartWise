@@ -4,7 +4,7 @@ Prices carts against versioned promotion rules. It finds the lowest valid total,
 
 ## Run
 
-Prerequisites: Docker running; Node 22+ for the tests and harness (checked on 22 and 24). Without Node, the checks can run in a container on the stack's network (named after the project folder, e.g. `fullname_p3_default`):
+Prerequisites: Docker running, with at least 4 CPU cores and about 2 GB of memory available to it (Docker Desktop's default is all cores); Node 22+ for the tests and harness (checked on 22 and 24). Without Node, the checks can run in a container on the stack's network (named after the project folder, e.g. `fullname_p3_default`):
 `docker run --rm --network fullname_p3_default -v "$PWD:/w" -w /w node:22-alpine sh -c "npm ci && npx tsx harness/verify.ts --base http://lb:80"`
 
 ```
@@ -27,6 +27,8 @@ curl localhost:8088/quotes/<quoteId>/replay      # reprices under the quote's ow
 curl -X POST localhost:8088/orders -H 'content-type: application/json' -d '{"quoteId":"<quoteId>"}'
 ```
 
+Or open http://localhost:8088/dashboard: an optional page over the same API to publish rules, quote a cart and see its trace, replay, check out and run a simulation. Nothing else depends on it.
+
 ## API
 
 | Method and path | Purpose |
@@ -41,6 +43,7 @@ curl -X POST localhost:8088/orders -H 'content-type: application/json' -d '{"quo
 | `POST /orders/{id}/returns` `{lines}` | Refund whole lines at the net paid |
 | `POST /simulations` `{rules, from?, to?}` | What orders in a window (default: last 7 days) would have cost under a draft rule set |
 | `GET /health`, `GET /metrics` | Liveness; per-replica pricing counters |
+| `GET /dashboard` | Optional page over the endpoints above |
 
 ## Tests and harness
 
@@ -54,7 +57,7 @@ curl -X POST localhost:8088/orders -H 'content-type: application/json' -d '{"quo
 | `npx tsx harness/load.ts [journeys] [concurrency]` | Quote, checkout, retry and return journeys, with an invariant checker |
 | `npx tsx harness/bench.ts`, `harness/budget.ts` | In-process engine latency; missed savings vs search budget |
 
-Last `npm run verify -- --chaos`, run as a reviewer would: the zip unzipped into a new folder, plain `docker compose up` with nothing cached, on the development laptop (12 logical cores, everything on one machine): 7/7 checks passed. 40/40 golden carts, 1 distinct result over 1,000 quotes, exactly 1 of 200 racing redemptions got the offer, 200/200 replays matched across a mid-load publish, line sums exact on every quote, invariants held with a replica killed mid-load, and **p95 28.7 ms at 200 quotes/s** (p50 17.7, p99 38.9; 30-line carts, 500 rules, 6,000 quotes in 30 s; a second run gave p95 25.5 ms). Blind runs on unseen seeds: `npm run blind` passed on 4 seeds (18,000 oracle-checked carts, 2,200 large carts); the load test on 3 unseen seeds gave p95 33.5, 26.6 and 29.2 ms at 200/s with every invariant held. Postgres restarted during a 200/s run: about 50 requests got a 500 while it was down, both replicas stayed up and reconnected, replays matched and every invariant held.
+Last `npm run verify -- --chaos`, run as a reviewer would: the zip unzipped into a new folder, plain `docker compose up` with nothing cached, on the development laptop (12 logical cores, everything on one machine): 7/7 checks passed. 40/40 golden carts, 1 distinct result over 1,000 quotes, exactly 1 of 200 racing redemptions got the offer, 200/200 replays matched across a mid-load publish, line sums exact on every quote, invariants held with a replica killed mid-load, and **p95 28.6 ms at 200 quotes/s** (p50 15.2, p99 44.9; 30-line carts, 500 rules, 6,000 quotes in 30 s; the next two runs gave p95 24.1 and 23.2 ms). Blind runs on unseen seeds: `npm run blind` passed on 4 seeds (18,000 oracle-checked carts, 2,200 large carts); the load test on 3 unseen seeds gave p95 33.5, 26.6 and 29.2 ms at 200/s with every invariant held. Postgres restarted during a 200/s run: about 50 requests got a 500 while it was down, both replicas stayed up and reconnected, replays matched and every invariant held.
 
 ## Layout
 
@@ -63,23 +66,24 @@ Last `npm run verify -- --chaos`, run as a reviewer would: the zip unzipped into
 | `app/src/engine` | Pure engine: rule compilation and index, cart split, search, spread, trace |
 | `app/src/pricing` | Worker-thread pool running the engine off the event loop |
 | `app/src/store` | Postgres: versions, quotes, checkout, claims, returns, simulation |
-| `app/src/api` | HTTP routes and validation |
+| `app/src/api` | HTTP routes and validation; `dashboard.ts`, the optional page |
 | `harness/` | Generator, golden pack, oracle, load, rate and invariant scripts, `verify` |
 | `tests/` | Automated tests |
 | `db/` | Schema |
 
 ## Known limits
 
-- **Latency headroom on one laptop.** p95 at `harness/rate.ts` (30-line carts, 500 rules, after a 3 s unmeasured warm-up): 25–29 ms at 200/s, 36 ms at 250/s, 67 ms at 300/s. Two replicas, Postgres, nginx and the load generator share 12 logical cores, and results move by several ms with whatever else the laptop is doing. `POST /quotes` returns a `Server-Timing` header (`read`, `price`, `write`); at 200/s they were p50/p95 1.5/2.7, 6.8/12.2 and 3.1/5.0 ms. The rest of the client's time is nginx, Docker Desktop's port forwarding and the 11 KB response with its trace.
+- **Latency headroom depends on the machine.** p95 at `harness/rate.ts` (30-line carts, 500 rules, after a 3 s unmeasured warm-up), on the development laptop (12 logical cores, everything on one machine): 22–24 ms at 200/s; on a cool machine, 36 ms at 250/s and 67 ms at 300/s. To see what a weaker reviewer machine gets, every container was pinned to fewer cores (`cpuset`): with 4 cores, p95 was 30–41 ms at 200/s; with 3 cores, about 400 ms, because the stack needs about 3 cores' worth of CPU at that rate and requests queue. After an hour of continuous load the laptop throttled its CPU to about 65% of base clock, and p95 at 200/s rose to 80–220 ms with every correctness check still passing. So the p95 check needs about 4 free cores at normal clock speed; pricing CPU per quote is the limit, not a lock or a slow query. `POST /quotes` returns a `Server-Timing` header (`read`, `price`, `write`); at 200/s they were p50/p95 1.5/2.7, 6.8/12.2 and 3.1/5.0 ms. The rest of the client's time is nginx, Docker Desktop's port forwarding and the 11 KB response with its trace.
 - **The p95 check needs a host with free memory.** On the development laptop with under 1.5 GB of RAM free, Windows paged the Docker VM (up to 18,000 pages/s) and the same build swung from p95 30 ms to over 1 s between runs, while every correctness check still passed. `harness/rate.ts` prints server-side stage times that tell the two apart: if `read` (one indexed query, normally about 3 ms) is slow as well as `price`, the host is starved, not the engine. Close memory-heavy applications, or give Docker more memory, before measuring.
 - **How the target was reached: profile, fix, measure.** At 200/s the bottleneck was total CPU, not one slow step: pricing needed more cores than the machine had, so requests queued (p95 1.4 s). Each fix below came from a CPU profile of the engine (`node --cpu-prof` over `harness/bench.ts`), and each was checked to leave every price, rule and trace unchanged by hashing the output of 500 carts before and after.
   1. Stackable rules were re-matched against every unit at every search leaf (two-thirds of CPU). Matched once per cart instead.
   2. Leaves that tie the best total (about 80% of them) built a full tie-break key with strings and copies (39% of CPU). Now compared in place against the incumbent's key, read off lists the search keeps up to date; the full key is built only for a new best.
   3. Leaf evaluation sorted the picked rules and kept values in maps (20%). Rules are now sorted once per cart, values kept in arrays.
-  4. Node budget 500 → 200: 2.5x less search CPU for 0.1 points of savings on 30-line carts (table in `app/src/engine/price.ts`, from `harness/budget.ts`).
+  4. Node budget 500 → 200: 2.5x less search CPU at the time (1.4x after fixes 6 and 7) for 0.1 points of savings on 30-line carts (table in `app/src/engine/price.ts`, from `harness/budget.ts`).
   5. Two pricing threads per replica instead of four. More threads mostly fought Postgres and Docker's networking for the same cores: p95 at 200/s went from 31–43 ms to 24 ms, and at 300/s from 141 ms to 67 ms (measurements in `docker-compose.yml`).
-  6. Smaller: nginx reuses upstream connections; quote JSON is stored with lz4 rather than pglz compression.
-  Engine time per 30-line cart went from p50 8.5 ms / mean 12 ms to mean about 5 ms.
+  6. Local search reran greedy up to 40 times and built a full solution (tie-break key, signature, copies) for every run, though almost all runs lose. Each run now checks against the current best first and builds a solution only when it wins. Search leaves are likewise ranked without their per-unit amounts, which only a new best needs. Together: engine p50 3.4–3.6 → 3.0–3.3 ms on `harness/bench.ts`.
+  7. Smaller: nginx reuses upstream connections; quote JSON is stored with lz4 rather than pglz compression.
+  Engine time per 30-line cart went from p50 8.5 ms / mean 12 ms to p50 about 3 ms.
 - **Optimality is proven only when the search finishes.** Small and medium carts finish (all golden carts, all oracle carts). On carts above about 40 units the 200-node budget usually runs out, and the price is the best found: never worse than greedy plus local search. `trace.search.complete` says which.
 - Returns are whole lines only; once-per-30-days claims are not released on return.
 - No authentication, and no rule start or end dates.

@@ -289,8 +289,15 @@ export class Store {
     let draftTotal = 0;
     const byRule = new Map<string, { orders: number; saving: number }>();
     const changes: { orderId: string; actual: number; draft: number }[] = [];
+    // Simulation prices on this replica's main thread (drafts are one-off, so not worth shipping to
+    // the workers' per-version caches). Yield after every few ms of work, so quotes and checkouts
+    // on this replica wait at most one slice, not the whole simulation.
+    let slice = performance.now();
     for (let i = 0; i < orders.length; i++) {
-      if (i % 50 === 49) await new Promise((r) => setImmediate(r)); // let other requests through
+      if (performance.now() - slice > 4) {
+        await new Promise((r) => setImmediate(r));
+        slice = performance.now();
+      }
       const o = orders[i];
       const q = priceCart(cs, o.cart, o.ctx, o.engine);
       actualTotal += o.total;

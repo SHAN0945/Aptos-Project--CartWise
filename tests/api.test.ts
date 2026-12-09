@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import pg from "pg";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../app/src/app.js";
+import { exampleCart, exampleRules } from "../app/src/api/dashboard.js";
 
 /**
  * API + Postgres integration tests. Needs a scratch database it may wipe:
@@ -177,6 +178,19 @@ describe.skipIf(!url).each([0, 2])("API over Postgres, %i pricing workers", (wor
     expect((await post(a, "/orders", { quoteId: q.quoteId })).statusCode).toBe(201); // erin now has a claim and a visit
     const rep = (await b.inject({ method: "GET", url: `/quotes/${q.quoteId}/replay` })).json();
     expect(rep).toMatchObject({ matches: true, total: 400 });
+  });
+
+  it("serves the optional dashboard, whose script parses and whose example rules and cart price as shown", async () => {
+    const page = await a.inject({ method: "GET", url: "/dashboard" });
+    expect(page.statusCode).toBe(200);
+    expect(page.headers["content-type"]).toContain("text/html");
+    const script = page.body.match(/<script>([\s\S]*)<\/script>/)![1];
+    expect(() => new Function(script)).not.toThrow(); // syntax only; it is not run here
+    await publish(exampleRules);
+    const q = await quote(exampleCart, "alice");
+    // SHIRT40 beats CAP-FREE (3400 vs 4000), then WELCOME takes 500 off a subtotal over 3000.
+    expect(q.trace.applied.map((x: { rule: string }) => x.rule)).toEqual(["SHIRT40", "WELCOME"]);
+    expect(q.total).toBe(2900);
   });
 
   it("returns 404 when replaying an unknown quote", async () => {

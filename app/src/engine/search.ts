@@ -106,25 +106,6 @@ export function makeSolution(
 }
 
 /**
- * Same order as compareSolutions(makeSolution(units, apps, leaf), b), building only as much of
- * the key as it takes to decide. Most leaves tie on total, and the signature is the costly part.
- */
-function beatsIncumbent(
-  units: readonly Unit[],
-  apps: readonly UnitApp[],
-  leaf: LeafResult,
-  b: Solution,
-  compareKey: () => number = () => compareSolutions({ ...rankKey(apps, leaf), total: b.total, sig: b.sig }, b),
-): Solution | null {
-  if (leaf.total !== b.total) return leaf.total < b.total ? makeSolution(units, apps, leaf) : null;
-  const head = compareKey();
-  if (head > 0) return null;
-  if (head < 0) return makeSolution(units, apps, leaf);
-  const sig = signature(units, apps, leaf);
-  return sig < b.sig ? makeSolution(units, apps, leaf, undefined, sig) : null;
-}
-
-/**
  * Most the order-level rules could take off a cart whose unit-level subtotal is at most `base`.
  * Amounts only grow with the subtotal, and at most one rule per exclusivity group applies.
  */
@@ -287,11 +268,23 @@ class State {
     this.save -= app.saving;
   }
 
-  /** Best complete solution for the current unit assignment, or `incumbent` if none beats it. */
+  /**
+   * Best complete solution for the current unit assignment, or `incumbent` if none beats it.
+   * Same order as compareSolutions, but builds only as much as it takes to decide: most leaves
+   * lose or tie on total, so they are ranked on a leaf without per-unit amounts, compared in
+   * place, and the signature (the costly part) only on a full tie. Only a winner is built.
+   */
   bestLeaf(incumbent: Solution | null): Solution | null {
-    const leaf = evaluateLeaf(this.p.units, this.net, this.owners, this.p.leaf);
-    if (!incumbent) return makeSolution(this.p.units, this.apps, leaf);
-    return beatsIncumbent(this.p.units, this.apps, leaf, incumbent, () => this.compareKey(leaf, incumbent)) ?? incumbent;
+    const { units, leaf: rules } = this.p;
+    const full = () => evaluateLeaf(units, this.net, this.owners, rules);
+    if (!incumbent) return makeSolution(units, this.apps, full());
+    const leaf = evaluateLeaf(units, this.net, this.owners, rules, false);
+    if (leaf.total !== incumbent.total) return leaf.total < incumbent.total ? makeSolution(units, this.apps, full()) : incumbent;
+    const head = this.compareKey(leaf, incumbent);
+    if (head > 0) return incumbent;
+    if (head < 0) return makeSolution(units, this.apps, full());
+    const sig = signature(units, this.apps, leaf);
+    return sig < incumbent.sig ? makeSolution(units, this.apps, full(), undefined, sig) : incumbent;
   }
 
   /**
@@ -416,13 +409,15 @@ export function candidateApps(p: Problem): UnitApp[] {
  * Greedy: take candidates biggest saving first, skipping any that clash with what is already
  * taken or use a banned rule. With no bans this is the baseline that goes wrong on adversarial carts.
  */
-export function greedyPass(p: Problem, cands: readonly UnitApp[], banned: ReadonlySet<string>): Solution {
+export function greedyPass(p: Problem, cands: readonly UnitApp[], banned: ReadonlySet<string>): Solution;
+export function greedyPass(p: Problem, cands: readonly UnitApp[], banned: ReadonlySet<string>, incumbent: Solution): Solution;
+export function greedyPass(p: Problem, cands: readonly UnitApp[], banned: ReadonlySet<string>, incumbent: Solution | null = null): Solution {
   const s = new State(p);
   for (const c of cands) {
     if (!banned.has(c.rule.id) && c.units.every((i) => !s.assigned[i]) && s.canUse(c.rule)) s.apply(c);
   }
   for (let i = 0; i < p.units.length; i++) if (!s.assigned[i]) s.skip(i);
-  return s.bestLeaf(null)!;
+  return s.bestLeaf(incumbent)!;
 }
 
 export const greedy = (p: Problem): Solution => greedyPass(p, candidateApps(p), new Set());
@@ -442,8 +437,9 @@ export function improveByBans(p: Problem, cands: readonly UnitApp[], maxPasses: 
     for (const id of appliedIds) {
       if (passes++ >= maxPasses) break;
       const trial = new Set(banned).add(id);
-      const sol = greedyPass(p, cands, trial);
-      if (compareSolutions(sol, best) < 0) {
+      // Returns `best` itself unless the trial beats it, without building a losing solution.
+      const sol = greedyPass(p, cands, trial, best);
+      if (sol !== best) {
         best = sol;
         banned = trial;
         improved = true;

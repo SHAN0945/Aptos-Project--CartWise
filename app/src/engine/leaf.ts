@@ -41,17 +41,23 @@ export function orderAmount(r: OrderRule, base: number): number {
 }
 
 type LeafRule = SingleRule | OrderRule;
+const NO_UNITS: number[] = [];
 const byPriorityThenId = (a: LeafRule, b: LeafRule) => b.priority - a.priority || (a.id < b.id ? -1 : 1);
 
 /**
  * Pick and apply the leaf rules. Both lists are pre-sorted by priority desc, id asc, which is
  * the order picked rules apply in; so no per-leaf sort, and values live in arrays, not maps.
+ *
+ * `withPerUnit: false` leaves each stack's perUnit empty and is otherwise identical. The search
+ * uses it to rank a leaf (total and picked rules); only a leaf that becomes the new best needs
+ * the per-unit amounts, so it is evaluated again in full.
  */
 export function evaluateLeaf(
   units: readonly Unit[],
   unitNet: readonly number[],
   owners: ReadonlyMap<string, unknown>,
   leaf: LeafRules,
+  withPerUnit = true,
 ): LeafResult {
   let base = leaf.offset;
   for (const v of unitNet) base += v;
@@ -83,10 +89,11 @@ export function evaluateLeaf(
   for (let k = 0; k < stackables.length; k++) {
     const r = stackables[k];
     if (!picked(r, sv[k])) continue;
-    const perUnit = new Array<number>(units.length).fill(0);
+    const perUnit = withPerUnit ? new Array<number>(units.length).fill(0) : NO_UNITS;
     for (const i of stackUnits[k]) {
-      perUnit[i] = Math.min(singleSaving(r, unitNet[i]), net[i]);
-      net[i] -= perUnit[i];
+      const v = Math.min(singleSaving(r, unitNet[i]), net[i]);
+      if (withPerUnit) perUnit[i] = v;
+      net[i] -= v;
     }
     stacks.push({ rule: r, perUnit });
   }

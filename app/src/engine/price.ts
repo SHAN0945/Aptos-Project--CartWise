@@ -54,11 +54,13 @@ export interface PriceOptions {
 /**
  * Measured on 150 30-line carts with 500 rules, against a 20k-node reference (harness/budget.ts):
  *   nodes   mean ms   savings missed
- *     0       3.8        1.04%
- *   200       4.9        0.55%
- *   500      12.2        0.45%
- * 500 nodes costs 2.5x the CPU of 200 for 0.1 points of savings, and CPU is what limits
- * throughput at 200 quotes/s. Small carts finish (prove the optimum) well inside 200 nodes.
+ *     0       2.4        1.04%
+ *   100       3.3        0.66%
+ *   200       5.0        0.55%
+ *   500       7.2        0.45%
+ * 500 nodes costs 1.4x the CPU of 200 for 0.1 points of savings (2.5x when 200 was chosen,
+ * before later engine fixes), and CPU is what limits throughput at 200 quotes/s.
+ * Small carts finish (prove the optimum) well inside 200 nodes.
  */
 export const DEFAULT_NODE_BUDGET = 200;
 export const DEFAULT_PASS_BUDGET = 40;
