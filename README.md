@@ -5,7 +5,7 @@ Prices carts against versioned promotion rules. It finds the lowest valid total,
 ## Run
 
 Prerequisites: Docker running, with at least 4 CPU cores and about 2 GB of memory available to it (Docker Desktop's default is all cores); Node 22+ for the tests and harness (checked on 22 and 24). Without Node, the checks can run in a container on the stack's network (named after the project folder, e.g. `fullname_p3_default`):
-`docker run --rm --network fullname_p3_default -v "$PWD:/w" -w /w node:22-alpine sh -c "npm ci && npx tsx harness/verify.ts --base http://lb:80"`
+`docker run --rm --network fullname_p3_default -v "${PWD}:/w" -v /w/node_modules -w /w node:22-alpine sh -c "npm ci && npx tsx harness/verify.ts --base http://lb:80"` (works in bash and PowerShell)
 
 ```
 docker compose up --build        # Postgres, two app replicas, nginx on :8088 (leave it running)
@@ -14,7 +14,7 @@ npm ci                           # only for tests and harness
 npm run verify                   # checks every Definition of Done item against the running stack
 ```
 
-Try it by hand (all amounts are integer minor units, 2000 = $20.00):
+Try it by hand (all amounts are integer minor units, 2000 = $20.00). These are bash commands; on Windows, run them in Git Bash or WSL, since PowerShell treats `curl` and the quoting differently, or use the dashboard below:
 
 ```
 curl -X POST localhost:8088/rule-sets -H 'content-type: application/json' \
