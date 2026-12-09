@@ -4,8 +4,8 @@ Prices carts against versioned promotion rules. It finds the lowest valid total,
 
 ## Run
 
-Prerequisites: Docker running, with at least 4 CPU cores and about 2 GB of memory available to it (Docker Desktop's default is all cores); Node 22+ for the tests and harness (checked on 22 and 24). Without Node, the checks can run in a container on the stack's network (named after the project folder, e.g. `fullname_p3_default`):
-`docker run --rm --network fullname_p3_default -v "${PWD}:/w" -v /w/node_modules -w /w node:22-alpine sh -c "npm ci && npx tsx harness/verify.ts --base http://lb:80"` (works in bash and PowerShell)
+Prerequisites: Docker running, with at least 4 CPU cores and about 2 GB of memory available to it (Docker Desktop's default is all cores); Node 22+ for the tests and harness (checked on 22 and 24). Without Node, the checks can run in a container on the stack's network:
+`docker run --rm --network p3-pricing_default -v "${PWD}:/w" -v /w/node_modules -w /w node:22-alpine sh -c "npm ci && npx tsx harness/verify.ts --base http://lb:80"` (works in bash and PowerShell)
 
 ```
 docker compose up --build        # Postgres, two app replicas, nginx on :8088 (leave it running)
@@ -13,6 +13,8 @@ docker compose up --build        # Postgres, two app replicas, nginx on :8088 (l
 npm ci                           # only for tests and harness
 npm run verify                   # checks every Definition of Done item against the running stack
 ```
+
+`npm run verify -- --chaos` also kills and restarts a replica during load. `docker compose down -v` stops everything and resets the database. If only the p95 check misses on the very first run after install (antivirus scanning new files, Docker still settling), run `npm run verify` again; see Known limits for how to tell a busy host from a slow engine.
 
 Try it by hand (all amounts are integer minor units, 2000 = $20.00). These are bash commands; on Windows, run them in Git Bash or WSL, since PowerShell treats `curl` and the quoting differently, or use the dashboard below:
 
@@ -50,14 +52,14 @@ Or open http://localhost:8088/dashboard: an optional page over the same API to p
 | Command | What it shows |
 |---|---|
 | `npm test` | Engine: 10,000 random carts vs a brute-force oracle, 40 golden carts, split vs whole search, property-based spread tests, and metamorphic tests (7 changes with a known effect on the best price, such as splitting a line, renaming rules or removing one, over 5,000 carts each). Postgres tests are skipped |
-| `npm run test:db` | Everything, plus API tests on real Postgres with two in-process replicas: 200-way redemption race, concurrent checkouts, returns, publishes, replay, simulation. Starts a throwaway Postgres on port 55432 |
+| `npm run test:db` | Everything, plus API tests on real Postgres with two in-process replicas: 200-way redemption race, concurrent checkouts, returns, publishes, replay, simulation. Starts a throwaway Postgres on port 55432 and removes it afterwards |
 | `npm run verify -- [--rps 200] [--seconds 30] [--chaos]` | Against `docker compose up`: golden pack via the API, 1,000 identical quotes, 200 concurrent redemptions, mid-load publish + 200 replays, exact line sums, p95 at the target rate; `--chaos` kills and restarts a replica during a load run |
 | `npm run blind -- [--seed N]` | The engine on data nothing was tuned on: fresh random seeds each run (printed, replayable), shipping defaults. 3,000 small carts against the brute-force oracle, 400 large carts (1–60 lines, 50–800 rules) checked for exact line sums, never worse than greedy, identical repeat pricing, and the same total with cart lines shuffled. `SEED=n npx tsx harness/rate.ts` does the same for the load test |
 | `npx tsx harness/rate.ts [rps] [seconds]` | Fixed-rate quote load (30-line carts, 500 rules) with a publish half-way |
 | `npx tsx harness/load.ts [journeys] [concurrency]` | Quote, checkout, retry and return journeys, with an invariant checker |
 | `npx tsx harness/bench.ts`, `harness/budget.ts` | In-process engine latency; missed savings vs search budget |
 
-Last `npm run verify -- --chaos`, run as a reviewer would: the zip unzipped into a new folder, plain `docker compose up` with nothing cached, on the development laptop (12 logical cores, everything on one machine): 7/7 checks passed. 40/40 golden carts, 1 distinct result over 1,000 quotes, exactly 1 of 200 racing redemptions got the offer, 200/200 replays matched across a mid-load publish, line sums exact on every quote, invariants held with a replica killed mid-load, and **p95 28.6 ms at 200 quotes/s** (p50 15.2, p99 44.9; 30-line carts, 500 rules, 6,000 quotes in 30 s; the next two runs gave p95 24.1 and 23.2 ms). Blind runs on unseen seeds: `npm run blind` passed on 4 seeds (18,000 oracle-checked carts, 2,200 large carts); the load test on 3 unseen seeds gave p95 33.5, 26.6 and 29.2 ms at 200/s with every invariant held. Postgres restarted during a 200/s run: about 50 requests got a 500 while it was down, both replicas stayed up and reconnected, replays matched and every invariant held.
+Last `npm run verify -- --chaos`, run as a reviewer would: the zip unzipped into a new folder, plain `docker compose up`, on the development laptop (12 logical cores, everything on one machine): 7/7 checks passed. 40/40 golden carts, 1 distinct result over 1,000 quotes, exactly 1 of 200 racing redemptions got the offer, 200/200 replays matched across a mid-load publish, line sums exact on every quote, invariants held with a replica killed mid-load, and **p95 24.0 ms at 200 quotes/s** (p50 14.7, p99 30.9; 30-line carts, 500 rules, 6,000 quotes in 30 s). Output: [docs/verify-run.png](docs/verify-run.png). Other runs of the same build gave p95 21.6, 22.0 and 22.5 ms; back-to-back runs while the laptop was busy went up to 48 ms and twice missed the target, which is the busy-host case under Known limits. Blind runs on unseen seeds: `npm run blind` passed on 4 seeds (18,000 oracle-checked carts, 2,200 large carts); the load test on 3 unseen seeds gave p95 33.5, 26.6 and 29.2 ms at 200/s with every invariant held. Postgres restarted during a 200/s run: about 50 requests got a 500 while it was down, both replicas stayed up and reconnected, replays matched and every invariant held.
 
 ## Layout
 

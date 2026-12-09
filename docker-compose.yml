@@ -1,3 +1,7 @@
+# A fixed project name, so containers and the network (p3-pricing_default) are named the same
+# whatever folder the project is unzipped into.
+name: p3-pricing
+
 services:
   db:
     image: postgres:17-alpine
