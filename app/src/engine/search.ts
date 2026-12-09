@@ -34,22 +34,14 @@ export interface Solution {
 }
 
 /**
- * Total order on solutions, so the answer never depends on search order:
- * lower total; then higher-priority rules; then lower rule ids, compared one sorted id at a time
- * (as ords, which are positions in id order); then assignment signature.
+ * Tie-break order: a total order on solutions, so the answer never depends on search order.
+ * State.bestLeaf implements it, deciding as early as it can:
+ *   1. lower total;
+ *   2. higher priorities: the applied rules' priorities sorted descending, compared one by one;
+ *      if one list is a prefix of the other, the shorter list (fewer rules) wins;
+ *   3. lower rule ids: the applied rules' ords (positions in id order), compared one by one;
+ *   4. the assignment signature (sig), compared as a string.
  */
-export type SolutionKey = Pick<Solution, "total" | "prios" | "ords" | "sig">;
-
-export function compareSolutions(a: SolutionKey, b: SolutionKey): number {
-  if (a.total !== b.total) return a.total - b.total;
-  for (let k = 0; k < Math.min(a.prios.length, b.prios.length); k++) {
-    if (a.prios[k] !== b.prios[k]) return b.prios[k] - a.prios[k];
-  }
-  if (a.prios.length !== b.prios.length) return a.prios.length - b.prios.length;
-  for (let k = 0; k < a.ords.length; k++) if (a.ords[k] !== b.ords[k]) return a.ords[k] - b.ords[k]; // same length here
-  return a.sig === b.sig ? 0 : a.sig < b.sig ? -1 : 1;
-}
-
 type RankKey = Pick<Solution, "prios" | "ords">;
 
 // rankKey's "seen this leaf" marks, by rule ord. A stamp per call avoids clearing the array.
@@ -270,7 +262,7 @@ class State {
 
   /**
    * Best complete solution for the current unit assignment, or `incumbent` if none beats it.
-   * Same order as compareSolutions, but builds only as much as it takes to decide: most leaves
+   * The tie-break order above, but builds only as much as it takes to decide: most leaves
    * lose or tie on total, so they are ranked on a leaf without per-unit amounts, compared in
    * place, and the signature (the costly part) only on a full tie. Only a winner is built.
    */
@@ -288,7 +280,7 @@ class State {
   }
 
   /**
-   * compareSolutions on priorities then ords, for this assignment plus `leaf` against `b`,
+   * Steps 2 and 3 of the tie-break order (priorities, then ords), for this assignment plus `leaf` against `b`,
    * read off the lists apply and undo maintain. Stops at the first difference, allocates little.
    */
   private compareKey(leaf: LeafResult, b: Solution): number {
