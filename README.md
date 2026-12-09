@@ -1,6 +1,6 @@
 # Promotion and pricing engine (P3)
 
-Prices carts against versioned promotion rules. It finds the lowest valid total, returns a trace of the rules applied and rejected (with reasons), and enforces once-per-30-days customer limits across two replicas. Design and reasoning: [docs/design.md](docs/design.md).
+Prices carts against versioned promotion rules. It finds the lowest valid total, returns a trace of the rules applied and rejected (with reasons), and enforces once-per-30-days customer limits across two replicas. Design and reasoning: [docs/design.md](docs/design.md) (also as [docs/design.pdf](docs/design.pdf)).
 
 ## Run
 
